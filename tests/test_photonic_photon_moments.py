@@ -327,6 +327,17 @@ def test_batched_autograd_gradients_match_finite_difference(backend):
     torch.testing.assert_close(data.grad, fd_grad, atol=1e-6, rtol=1e-5)
 
 
+def _require_complex_solve(device: str) -> None:
+    if device == 'mps':
+        matrix = torch.eye(1, device=device, dtype=torch.complex64)
+        try:
+            torch.linalg.solve(matrix, matrix)
+        except RuntimeError as error:
+            if 'MPS only supports floats' not in str(error):
+                raise
+            pytest.skip('This PyTorch MPS backend requires a real matrix for torch.linalg.solve')
+
+
 @pytest.mark.parametrize('device', ['cpu', 'cuda', 'mps'])
 @pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
 @pytest.mark.parametrize('backend', ['gaussian', 'bosonic', 'bargmann', 'fock'])
@@ -337,11 +348,10 @@ def test_photon_number_moments_device_dtype_and_grad(device, dtype, backend):
         pytest.skip('MPS is unavailable')
     if device == 'mps' and dtype == torch.float64:
         pytest.skip('MPS does not support float64')
-    if device == 'mps' and backend == 'bargmann':
-        pytest.skip('PyTorch MPS does not implement complex lu_factor used by Bargmann contraction')
+    if backend == 'bargmann':
+        _require_complex_solve(device)
 
     def build_and_eval(target_device):
-        use_grad = device != 'mps'
         if backend == 'bosonic':
             cat = dq.CatState(r=0.45, theta=0.2, p=0, cutoff=10).to(device=target_device, dtype=dtype)
             vac = dq.BosonicState('vac', nmode=1, cutoff=10).to(device=target_device, dtype=dtype)
@@ -353,28 +363,29 @@ def test_photon_number_moments_device_dtype_and_grad(device, dtype, backend):
         else:
             cir = dq.QumodeCircuit(2, 'vac', backend='gaussian')
         cir.s(0, 0.22)
-        if use_grad:
-            cir.mzi([0, 1], encode=True)
-        else:
-            cir.mzi([0, 1], [0.35, 0.2])
-        cir.loss_db(0, 0.5)
-        cir.to(device=target_device, dtype=dtype)
-        if use_grad:
-            data = torch.tensor([[0.35, 0.2], [0.75, -0.15]], device=target_device, dtype=dtype, requires_grad=True)
-            cir(data)
-        else:
+        if target_device == 'mps' or device == 'mps':
+            # Parameter gradient without vmap avoids upstream PyTorch MPS scatter/vmap limitations while
+            # verifying full forward + backward parity of photon_number_moments on Apple GPUs.
+            params = torch.tensor([0.35, 0.2], device=target_device, dtype=dtype, requires_grad=True)
+            cir.bs([0, 1], [params[0], params[1]])
+            cir.loss_db(0, 0.5)
+            cir.to(device=target_device, dtype=dtype)
             cir()
+        else:
+            cir.mzi([0, 1], encode=True)
+            cir.loss_db(0, 0.5)
+            cir.to(device=target_device, dtype=dtype)
+            params = torch.tensor([[0.35, 0.2], [0.75, -0.15]], device=target_device, dtype=dtype, requires_grad=True)
+            cir(params)
         powers = torch.tensor([[0, 0], [1, 1], [2, 1], [3, 0]], device=target_device)
         cov, mean = cir.photon_number_moments([1, 0])
         g2_num, _ = cir.photon_number_moments([1, 0], normal_ordered=True)
         p_raw = cir.photon_number_moments([1, 0], powers=powers)
         p_no = cir.photon_number_moments([1, 0], powers=powers, normal_ordered=True)
         p_cen = cir.photon_number_moments([1, 0], powers=powers, centered=True)
-        if not use_grad:
-            return (cov, mean, g2_num, p_raw, p_no, p_cen)
         loss = cov.sum() + mean.sum() + g2_num.sum() + p_raw.sum() + p_no.sum() + p_cen.sum()
         loss.backward()
-        return (cov, mean, g2_num, p_raw, p_no, p_cen, data.grad)
+        return (cov, mean, g2_num, p_raw, p_no, p_cen, params.grad)
 
     outputs = build_and_eval(device)
     for tensor in outputs:
@@ -549,3 +560,154 @@ def test_high_order_vacuum_moments_no_overflow_or_nan(backend):
         )
         loss.backward()
         assert ket.grad is not None and torch.isfinite(ket.grad).all()
+
+
+@pytest.mark.parametrize(
+    'diag_probs, expected_var_slope, expected_m4_slope', [([0.0, 1.0], 0.0, 0.0), ([0.5, 0.5], 0.25, 0.0625)]
+)
+def test_zero_weight_centered_conical_singularity_backward_and_jvp(diag_probs, expected_var_slope, expected_m4_slope):
+    base = torch.diag(torch.tensor(diag_probs, dtype=torch.complex128))
+
+    def eval_fock(t_val, *, powers=None, centered=True):
+        rho = (t_val * base).unsqueeze(0)
+        cir = dq.QumodeCircuit(1, 'vac', cutoff=2, basis=False, den_mat=True).double()
+        cir(state=rho)
+        out = cir.photon_number_moments(powers=powers, centered=centered, normalize=False)
+        return out[0] if isinstance(out, tuple) else out
+
+    # Reverse-mode AD on zero-weight centered moments of order >= 2 must return NaN (never bogus 1.0),
+    # while order 0 (weight) and order 1 (identically zero) remain smoothly differentiable.
+    t = torch.tensor(0.0, dtype=torch.double, requires_grad=True)
+    var = eval_fock(t).sum()
+    assert var.item() == 0.0
+    (g_var,) = torch.autograd.grad(var, t)
+    assert torch.isnan(g_var)
+
+    p_cen = eval_fock(t, powers=[(0,), (1,), (2,), (4,)])
+    assert torch.count_nonzero(p_cen) == 0
+    (g0,) = torch.autograd.grad(p_cen[0, 0], t, retain_graph=True)
+    (g1,) = torch.autograd.grad(p_cen[0, 1], t, retain_graph=True)
+    (g2,) = torch.autograd.grad(p_cen[0, 2], t, retain_graph=True)
+    (g4,) = torch.autograd.grad(p_cen[0, 3], t)
+    torch.testing.assert_close(g0, torch.tensor(1.0, dtype=torch.double))
+    torch.testing.assert_close(g1, torch.tensor(0.0, dtype=torch.double))
+    assert torch.isnan(g2) and torch.isnan(g4)
+
+    # Forward-mode JVP yields the exact directional right derivative along rho_0.
+    t0 = torch.tensor(0.0, dtype=torch.double)
+    dt = torch.tensor(1.0, dtype=torch.double)
+    v_out, dv_out = torch.func.jvp(lambda x: eval_fock(x).sum(), (t0,), (dt,))
+    assert v_out.item() == 0.0
+    torch.testing.assert_close(dv_out, torch.tensor(expected_var_slope, dtype=torch.double))
+
+    p_out, dp_out = torch.func.jvp(lambda x: eval_fock(x, powers=[(0,), (1,), (2,), (4,)]), (t0,), (dt,))
+    assert torch.count_nonzero(p_out) == 0
+    torch.testing.assert_close(
+        dp_out[0],
+        torch.tensor([1.0, 0.0, expected_var_slope, expected_m4_slope], dtype=torch.double),
+    )
+
+    # Batched non-poisoning: differentiating only the positive-weight row keeps batch[0] grad = 0 (not NaN).
+    t_batch = torch.tensor([0.0, 0.4], dtype=torch.double, requires_grad=True)
+    rho_batch = t_batch[:, None, None] * base.unsqueeze(0)
+    cir_b = dq.QumodeCircuit(1, 'vac', cutoff=2, basis=False, den_mat=True).double()
+    cir_b(state=rho_batch)
+    cov_b, _ = cir_b.photon_number_moments(normalize=False)
+    (g_valid_only,) = torch.autograd.grad(cov_b[1].sum(), t_batch, retain_graph=True)
+    torch.testing.assert_close(
+        g_valid_only, torch.tensor([0.0, expected_var_slope], dtype=torch.double), atol=1e-12, rtol=1e-11
+    )
+    (g_all,) = torch.autograd.grad(cov_b.sum(), t_batch)
+    assert torch.isnan(g_all[0])
+    torch.testing.assert_close(g_all[1], torch.tensor(expected_var_slope, dtype=torch.double), atol=1e-12, rtol=1e-11)
+
+
+def test_zero_weight_centered_bargmann_threshold_jvp_and_backward():
+    cir = dq.QumodeCircuit(2, 'vac', backend='bargmann', den_mat=True)
+    cir.s2([0, 1], encode=True)
+    cir.d(1, torch.tensor(0.2, dtype=torch.double), torch.tensor(0.3, dtype=torch.double))
+    cir.double()
+
+    def eval_branch(r_val, *, centered):
+        data = torch.stack([r_val, torch.zeros_like(r_val)]).unsqueeze(0)
+        cir(data)
+        branch, _ = cir.post_select(0, 1, detector='threshold', normalize=False)
+        cov, _ = branch.photon_number_moments(centered=centered, normalize=False)
+        return cov.sum()
+
+    # At r = 0, threshold click branch has w(r) = O(r^2) -> zero tangent -> JVP right derivative is 0.
+    r0 = torch.tensor(0.0, dtype=torch.double)
+    dr = torch.tensor(1.0, dtype=torch.double)
+    val_jvp, dval_jvp = torch.func.jvp(lambda x: eval_branch(x, centered=True), (r0,), (dr,))
+    assert val_jvp.item() == 0.0 and dval_jvp.item() == 0.0
+
+    # Reverse-mode on raw (centered=False) remains smooth (= 0), while centered=True flags NaN at w == 0.
+    r_req = torch.tensor(0.0, dtype=torch.double, requires_grad=True)
+    (g_raw,) = torch.autograd.grad(eval_branch(r_req, centered=False), r_req)
+    torch.testing.assert_close(g_raw, torch.tensor(0.0, dtype=torch.double))
+    (g_cen,) = torch.autograd.grad(eval_branch(r_req, centered=True), r_req)
+    assert torch.isnan(g_cen)
+
+
+@pytest.mark.parametrize('backend', ['gaussian', 'bargmann', 'fock'])
+def test_photon_number_moments_loss_endpoint_gradients(backend):
+    # Verify @_loss_readout preserves exact one-sided power slope at T = 0 for photon_number_moments.
+    cir = dq.QumodeCircuit(1, 'vac', cutoff=12, backend=backend, basis=False, den_mat=True)
+    cir.d(0, 0.5, 0.0)
+    cir.loss_t(0, encode=True)
+    cir.double()
+    power = torch.tensor([[0.0], [0.5]], dtype=torch.double, requires_grad=True)
+    cir(power)
+    # Coherent state |alpha=0.5> under transmittance T has <n> = 0.25*T, Var(n) = 0.25*T, G^(2) = 0.0625*T^2.
+    cov, mean = cir.photon_number_moments()
+    g2, _ = cir.photon_number_moments(normal_ordered=True)
+    (g_mean,) = torch.autograd.grad(mean.sum(), power, retain_graph=True)
+    (g_cov,) = torch.autograd.grad(cov.sum(), power, retain_graph=True)
+    (g_g2,) = torch.autograd.grad(g2.sum(), power)
+    torch.testing.assert_close(g_mean[:, 0], torch.tensor([0.25, 0.25], dtype=torch.double), atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(g_cov[:, 0], torch.tensor([0.25, 0.25], dtype=torch.double), atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(g_g2[:, 0], torch.tensor([0.0, 0.0625], dtype=torch.double), atol=1e-6, rtol=1e-5)
+
+
+def test_qmath_default_centered_matches_circuit():
+    from deepquantum.photonic.qmath import (
+        photon_number_moments_bosonic,
+        photon_number_moments_fock,
+        photon_number_moments_gaussian,
+    )
+
+    cir_f = dq.QumodeCircuit(1, [1], cutoff=2, basis=False)
+    ket = cir_f()
+    torch.testing.assert_close(
+        photon_number_moments_fock(ket, 1, 2, [0], powers=[(1,)]),
+        cir_f.photon_number_moments(powers=[(1,)]),
+    )
+    torch.testing.assert_close(
+        photon_number_moments_fock(ket, 1, 2, [0], powers=[(1,)]),
+        torch.tensor([[1.0]]),
+    )
+
+    cir_g = dq.QumodeCircuit(1, 'vac', backend='gaussian')
+    cir_g.d(0, 0.5, 0.0)
+    cov_g, mean_g = cir_g()
+    torch.testing.assert_close(
+        photon_number_moments_gaussian(cov_g, mean_g, [0], powers=[(1,)]),
+        cir_g.photon_number_moments(powers=[(1,)]),
+    )
+
+    cir_b = dq.QumodeCircuit(1, 'vac', backend='bosonic')
+    cir_b.d(0, 0.5, 0.0)
+    cov_b, mean_b, weight_b = cir_b()
+    torch.testing.assert_close(
+        photon_number_moments_bosonic(cov_b, mean_b, weight_b, [0], powers=[(1,)]),
+        cir_b.photon_number_moments(powers=[(1,)]),
+    )
+
+
+@pytest.mark.parametrize('backend', ['gaussian', 'bosonic'])
+def test_quadrature_units_changed_after_forward_raises(backend, monkeypatch):
+    cir = dq.QumodeCircuit(1, 'vac', backend=backend)
+    cir()
+    monkeypatch.setattr(dqp, 'hbar', 2 * dqp.hbar)
+    with pytest.raises(RuntimeError, match='Quadrature units changed after forward'):
+        cir.photon_number_moments()

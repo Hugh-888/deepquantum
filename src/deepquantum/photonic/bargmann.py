@@ -18,11 +18,13 @@ from torch.nn import functional
 import deepquantum.photonic as dqp
 
 from .qmath import (
+    _ZeroWeightCentered,
     _combine_factorial_moments,
     _gaussian_cumulant_photon_moments,
     _ladder_photon_number_moments_2nd,
     _required_factorial_orders,
     _wick_moments,
+    _zero_dir_finalize,
     fock_combinations,
     quadrature_to_ladder,
 )
@@ -789,11 +791,16 @@ def _photon_number_moments(
     centered: bool,
     normalize: bool,
 ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
-    r"""Evaluate 2nd-order or arbitrary higher-order photon-number moments from ``G(s, t)``.
+    r"""Evaluate 2nd-order or arbitrary higher-order photon-number moments from :math:`G(s, t)`.
 
-    Differentiating the normal-ordered generating function ``G(s, t) = Tr[rho e^{s^T a^+} e^{t^T a}]``
-    ``k_i`` times with respect to both ``s_i`` and ``t_i`` yields the exact factorial moment
-    :math:`\operatorname{Tr}[\rho \prod_i (a_i^\dagger)^{k_i} a_i^{k_i}]` without a Fock cutoff.
+    Differentiating the generating function :math:`G(s, t)` from :func:`_moment_generating`
+    :math:`k_i` times with respect to both :math:`s_i` and :math:`t_i` at the origin yields the
+    exact unnormalized factorial moment without a Fock cutoff:
+
+    .. math::
+
+        \left.\prod_i \frac{\partial^{2k_i} G(s, t)}{\partial s_i^{k_i}\,\partial t_i^{k_i}}\right|_{s=t=0}
+        = \operatorname{Tr}\!\left[\rho \prod_i (\hat a_i^\dagger)^{k_i} \hat a_i^{k_i}\right].
     """
     nwire = generating.nfree // 2
     weight_real = weight.real
@@ -830,6 +837,20 @@ def _photon_number_moments(
                 mean_norm = first / denom[:, None]
                 diff = first_c - mean_norm[:, None, :]
                 second = ((cov_c + diff.unsqueeze(-1) * diff.unsqueeze(-2)) * coeff[..., None, None]).sum(1).real
+                zero_mask = weight_real == 0
+                if not normalize and generating.nlin > 1 and bool(zero_mask.any()):
+
+                    def jvp_bargmann_gauss_2nd(dw: torch.Tensor, dcoeff: torch.Tensor) -> torch.Tensor:
+                        dfirst = (first_c * dcoeff[..., None]).sum(1).real
+                        safe_dw = torch.where(dw <= 0, torch.ones_like(dw), dw)
+                        dmean = dfirst / safe_dw[:, None]
+                        ddiff = first_c - dmean[:, None, :]
+                        val_pos = (
+                            ((cov_c + ddiff.unsqueeze(-1) * ddiff.unsqueeze(-2)) * dcoeff[..., None, None]).sum(1).real
+                        )
+                        return _zero_dir_finalize(val_pos, dw, dcoeff)
+
+                    second = _ZeroWeightCentered.apply(second, zero_mask, jvp_bargmann_gauss_2nd, weight_real, coeff)
             else:
                 raw_c = g2_c + first_c.diag_embed()
                 second = (raw_c * coeff[..., None, None]).sum(1).real
@@ -862,6 +883,17 @@ def _photon_number_moments(
         elif centered:
             denom = torch.where(weight_real == 0, torch.ones_like(weight_real), weight_real)
             second = (g2 - first.unsqueeze(-1) * (first / denom[:, None]).unsqueeze(-2)) + first.diag_embed()
+            zero_mask = weight_real == 0
+            if not normalize and bool(zero_mask.any()):
+
+                def jvp_bargmann_naux_2nd(dw: torch.Tensor, dg2: torch.Tensor, dfirst: torch.Tensor) -> torch.Tensor:
+                    safe_dw = torch.where(dw <= 0, torch.ones_like(dw), dw)
+                    val_pos = (
+                        dg2 - dfirst.unsqueeze(-1) * (dfirst / safe_dw[:, None]).unsqueeze(-2)
+                    ) + dfirst.diag_embed()
+                    return _zero_dir_finalize(val_pos, dw, dg2, dfirst)
+
+                second = _ZeroWeightCentered.apply(second, zero_mask, jvp_bargmann_naux_2nd, weight_real, g2, first)
         else:
             second = g2 + first.diag_embed()
         if normalize:

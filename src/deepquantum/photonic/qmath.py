@@ -4,7 +4,7 @@ import itertools
 import math
 import warnings
 from collections import Counter
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from operator import index as operator_index
 from typing import Any
 
@@ -1009,6 +1009,78 @@ def _stirling_second(max_order: int) -> list[list[int]]:
     return table
 
 
+class _ZeroWeightCentered(torch.autograd.Function):
+    """Handle the conical singularity of unnormalized centered moments of order >= 2 at ``weight == 0``.
+
+    Forward returns ``0`` on zero-weight entries; forward-mode JVP evaluates the exact one-sided
+    directional derivative along the tangent; reverse-mode backward returns ``NaN`` on active
+    zero-weight entries instead of a bogus finite slope from replacing a zero denominator with ``1``.
+    """
+
+    @staticmethod
+    def forward(
+        y_regular: torch.Tensor,
+        zero_mask: torch.Tensor,
+        jvp_fn: Callable[..., torch.Tensor],
+        weight: torch.Tensor,
+        *args: torch.Tensor,
+    ) -> torch.Tensor:
+        mask = zero_mask.reshape([-1] + [1] * (y_regular.ndim - 1))
+        return torch.where(mask, torch.zeros_like(y_regular), y_regular)
+
+    @staticmethod
+    def setup_context(ctx: Any, inputs: tuple[Any, ...], output: torch.Tensor) -> None:
+        y_regular, zero_mask, jvp_fn, weight, *args = inputs
+        ctx.jvp_fn = jvp_fn
+        ctx.nargs = len(args)
+        ctx.save_for_backward(zero_mask, weight)
+        ctx.save_for_forward(zero_mask, y_regular, weight, *args)
+
+    @staticmethod
+    def jvp(
+        ctx: Any,
+        dy_regular: torch.Tensor | None,
+        _dmask: Any,
+        _dfn: Any,
+        dw: torch.Tensor | None,
+        *dargs: torch.Tensor | None,
+    ) -> torch.Tensor:
+        zero_mask, y_regular, weight, *args = ctx.saved_tensors
+        dy = torch.zeros_like(y_regular) if dy_regular is None else dy_regular
+        if not bool(zero_mask.any()):
+            return dy
+        dw_val = torch.zeros_like(weight) if dw is None else dw
+        dargs_val = tuple(torch.zeros_like(a) if da is None else da for a, da in zip(args, dargs, strict=True))
+        dy_zero = ctx.jvp_fn(dw_val, *dargs_val)
+        mask = zero_mask.reshape([-1] + [1] * (dy.ndim - 1))
+        return torch.where(mask, dy_zero.to(dy.dtype), dy)
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[Any, ...]:
+        zero_mask, weight = ctx.saved_tensors
+        if not bool(zero_mask.any()):
+            return (grad_out, None, None, None, *([None] * ctx.nargs))
+        mask = zero_mask.reshape([-1] + [1] * (grad_out.ndim - 1))
+        active = mask & (grad_out != 0)
+        nan = torch.full_like(grad_out, float('nan'))
+        grad_y = torch.where(active, nan, grad_out)
+        row_active = active.flatten(1).any(dim=-1)
+        grad_w = torch.where(row_active, torch.full_like(weight, float('nan')), torch.zeros_like(weight))
+        return (grad_y, None, None, grad_w, *([None] * ctx.nargs))
+
+
+def _zero_dir_finalize(val_pos: torch.Tensor, dw: torch.Tensor, *dargs: torch.Tensor) -> torch.Tensor:
+    """Resolve ``jvp`` on zero-weight rows: ``val_pos`` for ``dw > 0``, ``0`` for zero tangents, else ``NaN``."""
+    shape = [-1] + [1] * (val_pos.ndim - 1)
+    dw_pos = (dw > 0).reshape(shape)
+    zero_tangent = dw == 0
+    for da in dargs:
+        zero_tangent = zero_tangent & (da.flatten(1) == 0).all(dim=-1)
+    zero_t = zero_tangent.reshape(shape)
+    nan = torch.full_like(val_pos, float('nan'))
+    return torch.where(dw_pos, val_pos, torch.where(zero_t, torch.zeros_like(val_pos), nan))
+
+
 def _scale_by_int(tensor: torch.Tensor, coef: int) -> torch.Tensor:
     """Multiply a floating tensor by an arbitrary-precision integer without int64 or 0*inf overflow."""
     if coef == 0:
@@ -1106,26 +1178,64 @@ def _combine_factorial_moments(
         return result.to(out_dtype)
 
     nwire = len(powers[0])
-    safe_weight = torch.where(w_acc == 0, torch.ones_like(w_acc), w_acc)
-    tables: dict[int, list[list[torch.Tensor]]] = {}
-    for i in range(nwire):
-        max_i = max((row[i] for row in powers), default=0)
-        if max_i > 0:
-            unit = tuple(1 if j == i else 0 for j in range(nwire))
-            mean_i = factorial_map[unit].real.to(acc_dtype) / safe_weight
-            tables[i] = _shifted_stirling_table(max_i, mean_i)
+    zero_mask = w_acc == 0
+
+    def eval_centered_for_rows(
+        w_in: torch.Tensor, f_vals: dict[tuple[int, ...], torch.Tensor], target_rows: list[tuple[int, ...]]
+    ) -> torch.Tensor:
+        safe_w = torch.where(w_in <= 0, torch.ones_like(w_in), w_in)
+        tables: dict[int, list[list[torch.Tensor]]] = {}
+        for i in range(nwire):
+            max_i = max((row[i] for row in target_rows), default=0)
+            if max_i > 0:
+                unit = tuple(1 if j == i else 0 for j in range(nwire))
+                mean_i = f_vals[unit] / safe_w
+                tables[i] = _shifted_stirling_table(max_i, mean_i)
+        cols = []
+        for row in target_rows:
+            ranges = [range(c + 1) if c else (0,) for c in row]
+            acc = None
+            for sub in itertools.product(*ranges):
+                term = f_vals[sub]
+                for i, (c, j) in enumerate(zip(row, sub, strict=True)):
+                    if c:
+                        term = term * tables[i][c][j]
+                acc = term if acc is None else acc + term
+            assert acc is not None
+            cols.append(acc)
+        return torch.stack(cols, dim=-1)
+
+    f_acc = {order: val.real.to(acc_dtype) for order, val in factorial_map.items()}
+    high_indices = [idx for idx, row in enumerate(powers) if sum(row) >= 2]
+    high_rows = [powers[idx] for idx in high_indices]
+    high_result: torch.Tensor | None = None
+    if high_rows:
+        high_raw = eval_centered_for_rows(w_acc, f_acc, high_rows)
+        if not normalize and bool(zero_mask.any()):
+            f_keys = list(f_acc)
+            f_tensors = [f_acc[k] for k in f_keys]
+
+            def jvp_high(dw: torch.Tensor, *df_tensors: torch.Tensor) -> torch.Tensor:
+                df_map = dict(zip(f_keys, df_tensors, strict=True))
+                val_pos = eval_centered_for_rows(dw, df_map, high_rows)
+                return _zero_dir_finalize(val_pos, dw, *df_tensors)
+
+            high_result = _ZeroWeightCentered.apply(high_raw, zero_mask, jvp_high, w_acc, *f_tensors)
+        else:
+            high_result = high_raw
+
     centered_values = []
+    high_pos = 0
     for row in powers:
-        ranges = [range(c + 1) if c else (0,) for c in row]
-        acc = None
-        for sub in itertools.product(*ranges):
-            term = factorial_map[sub].real.to(acc_dtype)
-            for i, (c, j) in enumerate(zip(row, sub, strict=True)):
-                if c:
-                    term = term * tables[i][c][j]
-            acc = term if acc is None else acc + term
-        assert acc is not None
-        centered_values.append(acc)
+        deg = sum(row)
+        if deg == 0:
+            centered_values.append(w_acc)
+        elif deg == 1:
+            centered_values.append(torch.zeros_like(w_acc))
+        else:
+            assert high_result is not None
+            centered_values.append(high_result[:, high_pos])
+            high_pos += 1
     result = torch.stack(centered_values, dim=-1)
     if normalize:
         result = result / w_acc[:, None]
@@ -1164,7 +1274,7 @@ def _gaussian_photon_number_moments_2nd(
 def _ladder_photon_number_moments_2nd(
     mat_a: torch.Tensor, vec_b: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute ``(cov_n, g2_num, first)`` from normal-ordered ``(a^+, a)`` generating parameters ``(mat_a, vec_b)``."""
+    r"""Compute ``(cov_n, g2_num, first)`` from normal-ordered :math:`(\hat a^\dagger, \hat a)` parameters."""
     nwire = vec_b.shape[-1] // 2
     a_ss = mat_a[..., :nwire, :nwire]
     a_st = mat_a[..., :nwire, nwire:]
@@ -1187,16 +1297,37 @@ def _ladder_photon_number_moments_2nd(
 
 
 def _gaussian_ladder_normal_params(cov: torch.Tensor, mean: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Build normal-ordered ladder generating parameters ``(mat_a, vec_b)`` in ``(a^+, a)`` order."""
+    r"""Build normal-ordered ladder generating parameters in :math:`(\hat a^\dagger, \hat a)` order."""
     nwire = cov.shape[-1] // 2
     scale = cov.new_tensor(dqp.hbar / (4 * dqp.kappa**2))
-    delta = (cov / scale - torch.eye(2 * nwire, dtype=cov.dtype, device=cov.device)) + 0j
-    identity = torch.eye(nwire, dtype=delta.dtype, device=delta.device)
-    omega = torch.cat([torch.cat([identity, identity * 1j], dim=-1), torch.cat([identity, identity * -1j], dim=-1)])
-    normal = 0.25 * (omega @ delta @ omega.mH)
-    mat_a = torch.cat([normal[..., nwire:, :], normal[..., :nwire, :]], dim=-2)
-    mean_ladder = quadrature_to_ladder(mean).squeeze(-1)
-    vec_b = torch.cat([mean_ladder[..., nwire:], mean_ladder[..., :nwire]], dim=-1)
+    delta = cov / scale - torch.eye(2 * nwire, dtype=cov.dtype, device=cov.device)
+    dx = delta[..., :nwire, :nwire]
+    dp = delta[..., nwire:, nwire:]
+    dxp = delta[..., :nwire, nwire:]
+    dpx = delta[..., nwire:, :nwire]
+    # Direct block expansion of (1/4) * Omega @ delta @ Omega^H avoids complex matmul on MPS.
+    sum_xp = 0.25 * (dx + dp)
+    diff_xp = 0.25 * (dx - dp)
+    anti_xp = 0.25 * (dpx - dxp)
+    sym_xp = 0.25 * (dpx + dxp)
+    # Reorder from (a, a^\dagger) to (a^\dagger, a):
+    #   mat_a = [[(a^\dagger, a^\dagger), (a^\dagger, a)], [(a, a^\dagger), (a, a)]].
+    a_ss = torch.complex(diff_xp, -sym_xp)
+    a_st = torch.complex(sum_xp, -anti_xp)
+    a_ts = torch.complex(sum_xp, anti_xp)
+    a_tt = torch.complex(diff_xp, sym_xp)
+    mat_a = torch.cat([torch.cat([a_ss, a_st], dim=-1), torch.cat([a_ts, a_tt], dim=-1)], dim=-2)
+    mu = mean.squeeze(-1) * (0.5 / scale.sqrt())
+    mux = mu[..., :nwire]
+    mup = mu[..., nwire:]
+    # Holomorphic continuation: a^\dagger -> (mux - i mup) / 2sqrt(c), a -> (mux + i mup) / 2sqrt(c).
+    if mu.is_complex():
+        b_s = mux - 1j * mup
+        b_t = mux + 1j * mup
+    else:
+        b_s = torch.complex(mux, -mup)
+        b_t = torch.complex(mux, mup)
+    vec_b = torch.cat([b_s, b_t], dim=-1)
     return mat_a, vec_b
 
 
@@ -1229,17 +1360,10 @@ def _gaussian_cumulant_photon_moments(
             needed.add(sub)
     zero = (0,) * nact
 
-    g_mats = []
-    be_vecs = []
-    for i in range(nact):
-        g = a_act.new_zeros(batch, 2 * nact, 2 * nact)
-        g[..., :, i] = a_act[..., :, i + nact]
-        g[..., :, i + nact] = a_act[..., :, i]
-        g_mats.append(g)
-        be = b_act.new_zeros(batch, 2 * nact)
-        be[..., i] = b_act[..., i + nact]
-        be[..., i + nact] = b_act[..., i]
-        be_vecs.append(be)
+    a_col_s = [a_act[..., :, i + nact] for i in range(nact)]
+    a_col_t = [a_act[..., :, i] for i in range(nact)]
+    be_s = [b_act[..., i + nact] for i in range(nact)]
+    be_t = [b_act[..., i] for i in range(nact)]
 
     eye = torch.eye(2 * nact, dtype=acc_complex, device=a_act.device).expand(batch, -1, -1)
     p_mat: dict[tuple[int, ...], torch.Tensor] = {zero: eye}
@@ -1254,9 +1378,16 @@ def _gaussian_cumulant_photon_moments(
             if c:
                 prev = r[:i] + (c - 1,) + r[i + 1 :]
                 p_prev = p_mat[prev]
-                term_p = c * (p_prev @ g_mats[i])
+                # P_prev @ G_i has only columns i and i + nact nonzero; elementwise sum avoids complex matmul on MPS.
+                col_i = (p_prev * a_col_s[i].unsqueeze(-2)).sum(-1)
+                col_in = (p_prev * a_col_t[i].unsqueeze(-2)).sum(-1)
+                term_p = p_prev.new_zeros(p_prev.shape)
+                term_p[..., :, i] = c * col_i
+                term_p[..., :, i + nact] = c * col_in
                 p_r = term_p if p_r is None else p_r + term_p
-                term_d = (0.5 * c) * torch.einsum('bi,bij,bj->b', be_vecs[i], p_prev, b_act)
+                pb_i = (p_prev[..., i, :] * b_act).sum(-1)
+                pb_in = (p_prev[..., i + nact, :] * b_act).sum(-1)
+                term_d = (0.5 * c) * (be_s[i] * pb_i + be_t[i] * pb_in)
                 disp_r = term_d if disp_r is None else disp_r + term_d
         assert p_r is not None and disp_r is not None
         p_mat[r] = p_r
@@ -1316,10 +1447,11 @@ def photon_number_moments_gaussian(
     *,
     powers: list[tuple[int, ...]] | None = None,
     normal_ordered: bool = False,
-    centered: bool = True,
+    centered: bool | None = None,
     normalize: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
     """Get 2nd-order or arbitrary higher-order photon-number moments for Gaussian states."""
+    resolved_centered = _resolve_photon_moment_options(powers, normal_ordered, centered)
     if cov.ndim == 2:
         cov = cov.unsqueeze(0)
     if mean.ndim == 2:
@@ -1327,20 +1459,17 @@ def photon_number_moments_gaussian(
     batch = max(cov.shape[0], mean.shape[0])
     cov = cov.expand(batch, -1, -1)
     mean = mean.expand(batch, -1, -1)
-    nmode = cov.shape[-1] // 2
-    indices = wires + [wire + nmode for wire in wires]
-    cov = cov[..., indices, :][..., indices]
-    mean = mean[..., indices, :]
+    cov, mean = _gaussian_marginal([cov, mean], wires)
     if powers is None:
         cov_n, g2_num, first = _gaussian_photon_number_moments_2nd(cov, mean)
         if normal_ordered:
             return g2_num, first
-        if centered:
+        if resolved_centered:
             return cov_n, first
         return g2_num + first.diag_embed(), first
     mat_a, vec_b = _gaussian_ladder_normal_params(cov, mean)
     if not normal_ordered:
-        return _gaussian_cumulant_photon_moments(mat_a, vec_b, powers, centered=centered, out_dtype=cov.dtype)
+        return _gaussian_cumulant_photon_moments(mat_a, vec_b, powers, centered=resolved_centered, out_dtype=cov.dtype)
     factorial_orders = _required_factorial_orders(powers, normal_ordered=True, centered=False)
     paired = [order + order for order in factorial_orders]
     vals = _wick_moments(mat_a, vec_b, paired)
@@ -1357,10 +1486,11 @@ def photon_number_moments_bosonic(
     *,
     powers: list[tuple[int, ...]] | None = None,
     normal_ordered: bool = False,
-    centered: bool = True,
+    centered: bool | None = None,
     normalize: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
     """Get 2nd-order or arbitrary higher-order photon-number moments for Bosonic states."""
+    resolved_centered = _resolve_photon_moment_options(powers, normal_ordered, centered)
     if cov.ndim == 3:
         cov = cov.unsqueeze(0)
     if mean.ndim == 3:
@@ -1372,10 +1502,9 @@ def photon_number_moments_bosonic(
     cov = cov.expand(batch, ncomb, -1, -1)
     mean = mean.expand(batch, ncomb, -1, -1)
     weight = weight.expand(batch, ncomb)
-    nmode = cov.shape[-1] // 2
-    indices = wires + [wire + nmode for wire in wires]
-    cov = cov[..., indices, :][..., indices].reshape(batch * ncomb, 2 * len(wires), 2 * len(wires))
-    mean = mean[..., indices, :].reshape(batch * ncomb, 2 * len(wires), 1)
+    cov, mean = _gaussian_marginal([cov, mean], wires)
+    cov = cov.reshape(batch * ncomb, 2 * len(wires), 2 * len(wires))
+    mean = mean.reshape(batch * ncomb, 2 * len(wires), 1)
     total_weight = weight.sum(-1).real
     if powers is None:
         if not bool(torch.isfinite(total_weight).all()):
@@ -1389,11 +1518,25 @@ def photon_number_moments_bosonic(
         first = (first_c * weight[..., None]).sum(1).real
         if normal_ordered:
             second = (g2_c * weight[..., None, None]).sum(1).real
-        elif centered:
+        elif resolved_centered:
             denom = torch.where(total_weight == 0, torch.ones_like(total_weight), total_weight)
             mean_norm = first / denom[:, None]
             diff = first_c - mean_norm[:, None, :]
             second = ((cov_c + diff.unsqueeze(-1) * diff.unsqueeze(-2)) * weight[..., None, None]).sum(1).real
+            zero_mask = total_weight == 0
+            if not normalize and bool(zero_mask.any()):
+
+                def jvp_bosonic_2nd(dw: torch.Tensor, dweight: torch.Tensor) -> torch.Tensor:
+                    dfirst = (first_c * dweight[..., None]).sum(1).real
+                    safe_dw = torch.where(dw <= 0, torch.ones_like(dw), dw)
+                    dmean = dfirst / safe_dw[:, None]
+                    ddiff = first_c - dmean[:, None, :]
+                    val_pos = (
+                        ((cov_c + ddiff.unsqueeze(-1) * ddiff.unsqueeze(-2)) * dweight[..., None, None]).sum(1).real
+                    )
+                    return _zero_dir_finalize(val_pos, dw, dweight)
+
+                second = _ZeroWeightCentered.apply(second, zero_mask, jvp_bosonic_2nd, total_weight, weight)
         else:
             raw_c = g2_c + first_c.diag_embed()
             second = (raw_c * weight[..., None, None]).sum(1).real
@@ -1401,7 +1544,7 @@ def photon_number_moments_bosonic(
             second = second / total_weight[:, None, None]
             first = first / total_weight[:, None]
         return second, first
-    factorial_orders = _required_factorial_orders(powers, normal_ordered=normal_ordered, centered=centered)
+    factorial_orders = _required_factorial_orders(powers, normal_ordered=normal_ordered, centered=resolved_centered)
     out_dtype = cov.dtype
     acc_real = torch.float64 if (not normal_ordered and cov.device.type != 'mps') else out_dtype
     acc_complex = torch.complex128 if acc_real == torch.float64 else torch.complex64
@@ -1414,7 +1557,12 @@ def photon_number_moments_bosonic(
     weighted = (vals * weight_e[..., None]).sum(1)
     fmap = {order: weighted[..., idx] for idx, order in enumerate(factorial_orders)}
     return _combine_factorial_moments(
-        fmap, powers, total_weight.to(acc_real), normal_ordered=normal_ordered, centered=centered, normalize=normalize
+        fmap,
+        powers,
+        total_weight.to(acc_real),
+        normal_ordered=normal_ordered,
+        centered=resolved_centered,
+        normalize=normalize,
     ).to(out_dtype)
 
 
@@ -1427,10 +1575,11 @@ def photon_number_moments_fock(
     *,
     powers: list[tuple[int, ...]] | None = None,
     normal_ordered: bool = False,
-    centered: bool = True,
+    centered: bool | None = None,
     normalize: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
     """Get 2nd-order or arbitrary higher-order photon-number moments from Fock state tensors."""
+    resolved_centered = _resolve_photon_moment_options(powers, normal_ordered, centered)
     if den_mat:
         rho = state.reshape(-1, cutoff**nmode, cutoff**nmode)
         prob = torch.diagonal(rho, dim1=1, dim2=2).reshape([-1] + [cutoff] * nmode).real
@@ -1458,10 +1607,8 @@ def photon_number_moments_fock(
         traced = [axis + 1 for axis in range(nwire) if axis not in active]
         return prob.sum(dim=traced) if traced else prob
 
-    first = torch.stack([(marginal([i]) * num).sum(-1) for i in range(nwire)], dim=-1)
-    safe_weight = torch.where(weight == 0, torch.ones_like(weight), weight)
-    means = first / safe_weight[:, None]
     if powers is None:
+        first = torch.stack([(marginal([i]) * num).sum(-1) for i in range(nwire)], dim=-1)
         second = prob.new_zeros(prob.shape[0], nwire, nwire)
         if normal_ordered:
             num_fac2 = num * (num - 1)
@@ -1471,14 +1618,35 @@ def photon_number_moments_fock(
                     val = (marginal([i, j]) * (num[:, None] * num[None, :])).sum(dim=(-2, -1))
                     second[:, i, j] = val
                     second[:, j, i] = val
-        elif centered:
-            diffs = [num[None, :] - means[:, i : i + 1] for i in range(nwire)]
-            for i in range(nwire):
-                second[:, i, i] = (marginal([i]) * diffs[i].square()).sum(-1)
-                for j in range(i + 1, nwire):
-                    val = (marginal([i, j]) * (diffs[i][:, :, None] * diffs[j][:, None, :])).sum(dim=(-2, -1))
-                    second[:, i, j] = val
-                    second[:, j, i] = val
+        elif resolved_centered:
+
+            def eval_fock_cov(w_in: torch.Tensor, p_in: torch.Tensor) -> torch.Tensor:
+                safe_w = torch.where(w_in <= 0, torch.ones_like(w_in), w_in)
+
+                def marg_in(active: list[int]) -> torch.Tensor:
+                    traced = [axis + 1 for axis in range(nwire) if axis not in active]
+                    return p_in.sum(dim=traced) if traced else p_in
+
+                f_in = torch.stack([(marg_in([i]) * num).sum(-1) for i in range(nwire)], dim=-1)
+                m_in = f_in / safe_w[:, None]
+                diffs = [num[None, :] - m_in[:, i : i + 1] for i in range(nwire)]
+                out = p_in.new_zeros(p_in.shape[0], nwire, nwire)
+                for i in range(nwire):
+                    out[:, i, i] = (marg_in([i]) * diffs[i].square()).sum(-1)
+                    for j in range(i + 1, nwire):
+                        val = (marg_in([i, j]) * (diffs[i][:, :, None] * diffs[j][:, None, :])).sum(dim=(-2, -1))
+                        out[:, i, j] = val
+                        out[:, j, i] = val
+                return out
+
+            second = eval_fock_cov(weight, prob)
+            zero_mask = weight == 0
+            if not normalize and bool(zero_mask.any()):
+
+                def jvp_fock_cov(dw: torch.Tensor, dprob: torch.Tensor) -> torch.Tensor:
+                    return _zero_dir_finalize(eval_fock_cov(dw, dprob), dw, dprob)
+
+                second = _ZeroWeightCentered.apply(second, zero_mask, jvp_fock_cov, weight, prob)
         else:
             num_sq = num.square()
             for i in range(nwire):
@@ -1493,44 +1661,90 @@ def photon_number_moments_fock(
         return second, first
 
     num_acc = torch.arange(cutoff, dtype=acc_dtype, device=prob.device)
-    means_acc = means.to(acc_dtype)
-    values = []
-    for row in powers:
-        active = [i for i, k in enumerate(row) if k > 0]
-        if not active:
-            values.append(weight.to(acc_dtype))
-            continue
-        p_act = marginal(active).to(acc_dtype)
-        for wire in reversed(active):
-            k = row[wire]
-            reduce_dims = tuple(range(p_act.ndim - 1))
-            support = (p_act != 0).any(dim=reduce_dims)
-            if not bool(support.any()):
-                p_act = p_act.sum(dim=-1) * 0
+
+    def eval_fock_powers(w_in: torch.Tensor, p_in: torch.Tensor, target_rows: list[tuple[int, ...]]) -> torch.Tensor:
+        p_acc = p_in.to(acc_dtype)
+        w_acc = w_in.to(acc_dtype)
+        safe_w = torch.where(w_acc <= 0, torch.ones_like(w_acc), w_acc)
+
+        def marg_acc(active: list[int]) -> torch.Tensor:
+            traced = [axis + 1 for axis in range(nwire) if axis not in active]
+            return p_acc.sum(dim=traced) if traced else p_acc
+
+        means_acc = (
+            torch.stack([(marg_acc([i]) * num_acc).sum(-1) for i in range(nwire)], dim=-1) / safe_w[:, None]
+            if resolved_centered
+            else None
+        )
+        cols = []
+        for row in target_rows:
+            active = [i for i, k in enumerate(row) if k > 0]
+            if not active:
+                cols.append(w_acc)
                 continue
-            idx = support.nonzero(as_tuple=False).flatten()
-            p_sub = p_act.index_select(-1, idx)
-            n_sub = num_acc.index_select(0, idx)
-            nonzero = p_sub != 0
-            if normal_ordered:
-                n_bc = n_sub.reshape([1] * (p_sub.ndim - 1) + [-1]).expand_as(p_sub)
-                n_safe = torch.where(nonzero, n_bc, torch.zeros_like(n_bc))
-                factor = torch.ones_like(n_safe)
-                for m in range(k):
-                    factor = factor * (n_safe - m)
-                factor = torch.where(nonzero, factor, torch.zeros_like(factor))
-                p_act = (p_sub * factor).sum(dim=-1)
-            elif centered:
-                shape = [p_sub.shape[0]] + [1] * (p_sub.ndim - 2) + [idx.numel()]
-                diff = (n_sub[None, :] - means_acc[:, wire : wire + 1]).reshape(shape).expand_as(p_sub)
-                diff_safe = torch.where(nonzero, diff, torch.zeros_like(diff))
-                p_act = (p_sub * (diff_safe**k)).sum(dim=-1)
+            if resolved_centered and sum(row) == 1:
+                cols.append(torch.zeros_like(w_acc))
+                continue
+            p_act = marg_acc(active)
+            for wire in reversed(active):
+                k = row[wire]
+                reduce_dims = tuple(range(p_act.ndim - 1))
+                support = (p_act != 0).any(dim=reduce_dims)
+                if not bool(support.any()):
+                    p_act = p_act.sum(dim=-1) * 0
+                    continue
+                idx = support.nonzero(as_tuple=False).flatten()
+                p_sub = p_act.index_select(-1, idx)
+                n_sub = num_acc.index_select(0, idx)
+                nonzero = p_sub != 0
+                if normal_ordered:
+                    n_bc = n_sub.reshape([1] * (p_sub.ndim - 1) + [-1]).expand_as(p_sub)
+                    n_safe = torch.where(nonzero, n_bc, torch.zeros_like(n_bc))
+                    factor = torch.ones_like(n_safe)
+                    for m in range(k):
+                        factor = factor * (n_safe - m)
+                    factor = torch.where(nonzero, factor, torch.zeros_like(factor))
+                    p_act = (p_sub * factor).sum(dim=-1)
+                elif resolved_centered:
+                    assert means_acc is not None
+                    shape = [p_sub.shape[0]] + [1] * (p_sub.ndim - 2) + [idx.numel()]
+                    diff = (n_sub[None, :] - means_acc[:, wire : wire + 1]).reshape(shape).expand_as(p_sub)
+                    diff_safe = torch.where(nonzero, diff, torch.zeros_like(diff))
+                    p_act = (p_sub * (diff_safe**k)).sum(dim=-1)
+                else:
+                    n_bc = n_sub.reshape([1] * (p_sub.ndim - 1) + [-1]).expand_as(p_sub)
+                    n_safe = torch.where(nonzero, n_bc, torch.zeros_like(n_bc))
+                    p_act = (p_sub * (n_safe**k)).sum(dim=-1)
+            cols.append(p_act)
+        return torch.stack(cols, dim=-1)
+
+    zero_mask = weight == 0
+    if resolved_centered and not normalize and bool(zero_mask.any()):
+        high_indices = [idx for idx, row in enumerate(powers) if sum(row) >= 2]
+        high_rows = [powers[idx] for idx in high_indices]
+        high_result: torch.Tensor | None = None
+        if high_rows:
+            high_raw = eval_fock_powers(weight, prob, high_rows)
+
+            def jvp_fock_high(dw: torch.Tensor, dprob: torch.Tensor) -> torch.Tensor:
+                return _zero_dir_finalize(eval_fock_powers(dw, dprob, high_rows), dw, dprob)
+
+            high_result = _ZeroWeightCentered.apply(high_raw, zero_mask, jvp_fock_high, weight, prob)
+        cols_out = []
+        high_pos = 0
+        for row in powers:
+            deg = sum(row)
+            if deg == 0:
+                cols_out.append(weight.to(acc_dtype))
+            elif deg == 1:
+                cols_out.append(torch.zeros_like(weight, dtype=acc_dtype))
             else:
-                n_bc = n_sub.reshape([1] * (p_sub.ndim - 1) + [-1]).expand_as(p_sub)
-                n_safe = torch.where(nonzero, n_bc, torch.zeros_like(n_bc))
-                p_act = (p_sub * (n_safe**k)).sum(dim=-1)
-        values.append(p_act)
-    result = torch.stack(values, dim=-1)
+                assert high_result is not None
+                cols_out.append(high_result[:, high_pos])
+                high_pos += 1
+        return torch.stack(cols_out, dim=-1).to(out_dtype)
+
+    result = eval_fock_powers(weight, prob, powers)
     if normalize:
         result = result / weight.to(acc_dtype)[:, None]
     return result.to(out_dtype)

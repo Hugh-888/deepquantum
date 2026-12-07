@@ -501,7 +501,7 @@ class QumodeCircuit(Operation):
                 result = self._forward_cv(data, state, is_prob, detector, stepwise or bool(self.sources))
             else:
                 result = self._forward_bargmann(data, state, is_prob)
-        if self.backend == 'gaussian':
+        if self.backend in ('gaussian', 'bosonic'):
             self._state_units = (dqp.hbar, dqp.kappa)
         self._state_detector = detector
         return result
@@ -3048,7 +3048,12 @@ class QumodeCircuit(Operation):
                 ``normal_ordered=True``. Default: ``None``
             normalize: Divide by the state weight :math:`\operatorname{Tr}\rho`, which must then
                 be positive for every batch entry. With ``normalize=False``, raw unnormalized
-                moments add over mutually exclusive post-selected branches. Default: ``True``
+                moments add over mutually exclusive post-selected branches. Unnormalized centered
+                moments of order :math:`\ge 2` have a conical singularity at zero state weight:
+                forward evaluation returns ``0``, forward-mode JVP yields the directional right
+                derivative, and reverse-mode gradients are ``nan`` on zero-weight entries (use
+                ``centered=False`` or ``normal_ordered=True`` for reverse-mode differentiation
+                through zero-weight branches). Default: ``True``
 
         Returns:
             ``(second, mean)`` of shapes ``(batch, K, K)`` and ``(batch, K)`` when ``powers is None``,
@@ -3075,12 +3080,17 @@ class QumodeCircuit(Operation):
             ... )
         """
         if self.mps or (self._with_delay and self.backend != 'bargmann') or self._spatial_submode_readout() is not None:
-            raise NotImplementedError('photon_number_moments does not support MPS, TDM or orthogonal basis modes')
+            raise NotImplementedError(
+                'photon_number_moments does not support MPS, Gaussian/Bosonic TDM or orthogonal basis modes '
+                '(Bargmann TDM delay loops are supported on current spatial outputs)'
+            )
         if self.backend == 'fock' and self.basis:
             raise NotImplementedError('Fock photon-number moments require basis=False')
         resolved_centered = _resolve_photon_moment_options(powers, normal_ordered, centered)
         wires = self.wires if wires is None else wires
         state = self._get_output_state()
+        if self.backend in ('gaussian', 'bosonic') and self._state_units != (dqp.hbar, dqp.kappa):
+            raise RuntimeError('Quadrature units changed after forward; recreate the circuit with consistent units')
         if self.backend == 'bargmann':
             if self._with_delay:
                 wires = [self._unroll_dict[w][-1] for w in _moment_wires(wires, self.nmode)]
