@@ -19,7 +19,8 @@ import deepquantum.photonic as dqp
 
 from .qmath import (
     _combine_factorial_moments,
-    _photon_number_moments_from_raw,
+    _gaussian_cumulant_photon_moments,
+    _ladder_photon_number_moments_2nd,
     _required_factorial_orders,
     _wick_moments,
     fock_combinations,
@@ -795,23 +796,47 @@ def _photon_number_moments(
     :math:`\operatorname{Tr}[\rho \prod_i (a_i^\dagger)^{k_i} a_i^{k_i}]` without a Fock cutoff.
     """
     nwire = generating.nfree // 2
+    weight_real = weight.real
+    out_dtype = weight_real.dtype
 
-    def eval_factorial(orders: list[tuple[int, ...]]) -> dict[tuple[int, ...], torch.Tensor]:
-        if not generating.naux:
+    def eval_factorial(
+        gen: BargmannPolyExp, w_eval: torch.Tensor, orders: list[tuple[int, ...]]
+    ) -> dict[tuple[int, ...], torch.Tensor]:
+        if not gen.naux:
             paired = [order + order for order in orders]
-            vals = (_wick_moments(generating.mat_a, generating.vec_b, paired) * generating.coeff_c.unsqueeze(-1)).sum(1)
+            vals = (_wick_moments(gen.mat_a, gen.vec_b, paired) * gen.coeff_c.unsqueeze(-1)).sum(1)
             return {order: vals[..., idx] for idx, order in enumerate(orders)}
         result: dict[tuple[int, ...], torch.Tensor] = {}
         for order in orders:
             positions = tuple(i for i, k in enumerate(order) for _ in range(k)) + tuple(
                 i + nwire for i, k in enumerate(order) for _ in range(k)
             )
-            result[order] = (
-                weight.to(generating.dtype) if not positions else _bargmann_derivative(generating, positions)
-            )
+            result[order] = w_eval.to(gen.dtype) if not positions else _bargmann_derivative(gen, positions)
         return result
 
     if powers is None:
+        if not bool(torch.isfinite(weight_real).all()):
+            raise ValueError('Moments require a finite state weight')
+        if normalize and bool((weight_real <= 0).any()):
+            raise ValueError('Normalized moments require a positive state weight')
+        if not generating.naux:
+            cov_c, g2_c, first_c = _ladder_photon_number_moments_2nd(generating.mat_a, generating.vec_b)
+            coeff = generating.coeff_c
+            first = (first_c * coeff[..., None]).sum(1).real
+            if normal_ordered:
+                second = (g2_c * coeff[..., None, None]).sum(1).real
+            elif centered:
+                denom = torch.where(weight_real == 0, torch.ones_like(weight_real), weight_real)
+                mean_norm = first / denom[:, None]
+                diff = first_c - mean_norm[:, None, :]
+                second = ((cov_c + diff.unsqueeze(-1) * diff.unsqueeze(-2)) * coeff[..., None, None]).sum(1).real
+            else:
+                raw_c = g2_c + first_c.diag_embed()
+                second = (raw_c * coeff[..., None, None]).sum(1).real
+            if normalize:
+                second = second / weight_real[:, None, None]
+                first = first / weight_real[:, None]
+            return second, first
         orders: list[tuple[int, ...]] = []
         unit_orders = [tuple(1 if j == i else 0 for j in range(nwire)) for i in range(nwire)]
         sq_orders = [tuple(2 if j == i else 0 for j in range(nwire)) for i in range(nwire)]
@@ -823,24 +848,51 @@ def _photon_number_moments(
                 pair = tuple(1 if m in (i, j) else 0 for m in range(nwire))
                 pair_orders[(i, j)] = pair
                 orders.append(pair)
-        fmap = eval_factorial(orders)
+        fmap = eval_factorial(generating, weight, orders)
         first = torch.stack([fmap[u].real for u in unit_orders], dim=-1)
-        raw_second = first.new_zeros(first.shape[0], nwire, nwire)
+        g2 = first.new_zeros(first.shape[0], nwire, nwire)
         for i in range(nwire):
-            raw_second[:, i, i] = fmap[sq_orders[i]].real + first[:, i]
+            g2[:, i, i] = fmap[sq_orders[i]].real
             for j in range(i + 1, nwire):
                 val = fmap[pair_orders[(i, j)]].real
-                raw_second[:, i, j] = val
-                raw_second[:, j, i] = val
-        return _photon_number_moments_from_raw(
-            raw_second, first, weight, normal_ordered=normal_ordered, centered=centered, normalize=normalize
-        )
+                g2[:, i, j] = val
+                g2[:, j, i] = val
+        if normal_ordered:
+            second = g2
+        elif centered:
+            denom = torch.where(weight_real == 0, torch.ones_like(weight_real), weight_real)
+            second = (g2 - first.unsqueeze(-1) * (first / denom[:, None]).unsqueeze(-2)) + first.diag_embed()
+        else:
+            second = g2 + first.diag_embed()
+        if normalize:
+            second = second / weight_real[:, None, None]
+            first = first / weight_real[:, None]
+        return second, first
 
+    if not generating.naux and generating.nlin == 1 and not normal_ordered:
+        if not bool(torch.isfinite(weight_real).all()):
+            raise ValueError('Moments require a finite state weight')
+        if normalize and bool((weight_real <= 0).any()):
+            raise ValueError('Normalized moments require a positive state weight')
+        result = _gaussian_cumulant_photon_moments(
+            generating.mat_a[:, 0], generating.vec_b[:, 0], powers, centered=centered, out_dtype=out_dtype
+        )
+        return result if normalize else result * weight_real[:, None]
+
+    gen_eval = generating
+    w_eval = weight_real
+    if not normal_ordered and out_dtype == torch.float32 and generating.device.type != 'mps':
+        gen_eval = BargmannPolyExp._from_tensors(
+            generating.mat_a.to(torch.complex128),
+            generating.vec_b.to(torch.complex128),
+            generating.coeff_c.to(torch.complex128),
+        )
+        w_eval = weight_real.to(torch.float64)
     factorial_orders = _required_factorial_orders(powers, normal_ordered=normal_ordered, centered=centered)
-    fmap = eval_factorial(factorial_orders)
+    fmap = eval_factorial(gen_eval, w_eval, factorial_orders)
     return _combine_factorial_moments(
-        fmap, powers, weight, normal_ordered=normal_ordered, centered=centered, normalize=normalize
-    )
+        fmap, powers, w_eval, normal_ordered=normal_ordered, centered=centered, normalize=normalize
+    ).to(out_dtype)
 
 
 # Conditional Fock readout for Gaussian states

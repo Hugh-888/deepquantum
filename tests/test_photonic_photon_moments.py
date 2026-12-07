@@ -485,3 +485,67 @@ def test_photon_number_moments_validation_and_unsupported():
     cir_delay_g()
     with pytest.raises(NotImplementedError, match='TDM'):
         cir_delay_g.photon_number_moments()
+
+
+@pytest.mark.parametrize('backend', ['gaussian', 'bosonic'])
+def test_coherent_state_float32_no_2nd_order_cancellation(backend):
+    cir = dq.QumodeCircuit(2, 'vac', backend=backend)
+    cir.d(0, 0.01, 0.0)
+    cir.d(1, 5000.0, 0.0)
+    cir()
+
+    g2_weak, mean_weak = cir.photon_number_moments(0, normal_ordered=True)
+    g2_weak_p = cir.photon_number_moments(0, powers=[(2,)], normal_ordered=True)
+    var_strong, mean_strong = cir.photon_number_moments(1)
+    var_strong_p = cir.photon_number_moments(1, powers=[(2,)], centered=True)
+
+    torch.testing.assert_close(mean_weak[0, 0], torch.tensor(1e-4, dtype=torch.float32), atol=1e-9, rtol=1e-5)
+    torch.testing.assert_close(g2_weak[0, 0, 0], torch.tensor(1e-8, dtype=torch.float32), atol=1e-12, rtol=1e-5)
+    torch.testing.assert_close(g2_weak_p[0, 0], torch.tensor(1e-8, dtype=torch.float32), atol=1e-12, rtol=1e-5)
+    torch.testing.assert_close(mean_strong[0, 0], torch.tensor(2.5e7, dtype=torch.float32), atol=0.0, rtol=1e-5)
+    torch.testing.assert_close(var_strong[0, 0, 0], torch.tensor(2.5e7, dtype=torch.float32), atol=0.0, rtol=1e-5)
+    if backend == 'gaussian':
+        torch.testing.assert_close(var_strong_p[0, 0], torch.tensor(2.5e7, dtype=torch.float32), atol=0.0, rtol=1e-5)
+        # Higher-order centered moments of strong coherent state (alpha=5000) via cumulants.
+        c4 = cir.photon_number_moments(1, powers=[(4,)], centered=True)[0, 0]
+        lam = 2.5e7
+        torch.testing.assert_close(c4, torch.tensor(lam + 3 * lam**2, dtype=torch.float32), atol=0.0, rtol=1e-5)
+
+
+def test_bargmann_float32_weak_coherent_and_high_order_fock_centered():
+    cir = dq.QumodeCircuit(2, 'vac', backend='bargmann')
+    cir.d(0, 0.01, 0.0)
+    cir.d(1, 5.0, 0.0)
+    cir()
+    g2_weak, _ = cir.photon_number_moments(0, normal_ordered=True)
+    var_strong, _ = cir.photon_number_moments(1)
+    torch.testing.assert_close(g2_weak[0, 0, 0], torch.tensor(1e-8, dtype=torch.float32), atol=1e-12, rtol=1e-5)
+    torch.testing.assert_close(var_strong[0, 0, 0], torch.tensor(25.0, dtype=torch.float32), atol=1e-4, rtol=1e-5)
+
+    # Number state |6> has identically zero central moments of all positive orders.
+    state = dq.BargmannState([6])
+    cen = state.photon_number_moments(powers=[(2,), (4,), (6,), (8,)], centered=True)
+    torch.testing.assert_close(cen, torch.zeros(1, 4, dtype=torch.float32), atol=1e-6, rtol=0.0)
+
+
+@pytest.mark.parametrize('backend', ['fock', 'gaussian', 'bosonic', 'bargmann'])
+def test_high_order_vacuum_moments_no_overflow_or_nan(backend):
+    kw = {'cutoff': 64, 'basis': False} if backend == 'fock' else {}
+    cir = dq.QumodeCircuit(1, 'vac', backend=backend, **kw)
+    cir()
+    for options in ({}, {'normal_ordered': True}, {'centered': True}):
+        val = cir.photon_number_moments(powers=[(27,)], **options)
+        assert torch.isfinite(val).all()
+        torch.testing.assert_close(val, torch.zeros(1, 1, dtype=val.dtype), atol=0.0, rtol=0.0)
+
+    if backend == 'fock':
+        ket = torch.zeros(1, 64, dtype=torch.complex64, requires_grad=True)
+        init = ket + torch.eye(1, 64, dtype=torch.complex64)
+        cir(state=init)
+        loss = (
+            cir.photon_number_moments(powers=[(27,)]).sum()
+            + cir.photon_number_moments(powers=[(27,)], normal_ordered=True).sum()
+            + cir.photon_number_moments(powers=[(27,)], centered=True).sum()
+        )
+        loss.backward()
+        assert ket.grad is not None and torch.isfinite(ket.grad).all()

@@ -1009,6 +1009,36 @@ def _stirling_second(max_order: int) -> list[list[int]]:
     return table
 
 
+def _scale_by_int(tensor: torch.Tensor, coef: int) -> torch.Tensor:
+    """Multiply a floating tensor by an arbitrary-precision integer without int64 or 0*inf overflow."""
+    if coef == 0:
+        return torch.zeros_like(tensor)
+    if coef == 1:
+        return tensor
+    if abs(coef) <= torch.finfo(tensor.dtype).max:
+        return tensor * float(coef)
+    if not bool((tensor != 0).any()):
+        return torch.zeros_like(tensor)
+    return tensor * tensor.new_tensor(float(coef))
+
+
+def _shifted_stirling_table(max_order: int, mean: torch.Tensor) -> list[list[torch.Tensor]]:
+    """Return shifted Stirling coefficients ``C[k][j]`` with ``(n - mean)^k = sum_j C[k][j] n^{underline j}``."""
+    table: list[list[torch.Tensor]] = [[torch.ones_like(mean)]]
+    for k in range(1, max_order + 1):
+        prev = table[k - 1]
+        row: list[torch.Tensor] = []
+        for j in range(k + 1):
+            val = prev[j - 1] if j > 0 else None
+            if j < k:
+                term = (j - mean) * prev[j]
+                val = term if val is None else val + term
+            assert val is not None
+            row.append(val)
+        table.append(row)
+    return table
+
+
 def _required_factorial_orders(
     powers: list[tuple[int, ...]],
     *,
@@ -1018,25 +1048,15 @@ def _required_factorial_orders(
     """Collect the unique normal-ordered factorial multi-indices needed for the requested powers."""
     if normal_ordered:
         return list(dict.fromkeys(powers))
-    nwire = len(powers[0])
-    raw_orders: dict[tuple[int, ...], None] = {}
+    factorial_orders: dict[tuple[int, ...], None] = {}
     if centered:
-        zero = (0,) * nwire
-        raw_orders[zero] = None
-        for i in range(nwire):
-            if any(row[i] > 0 for row in powers):
-                unit = tuple(1 if j == i else 0 for j in range(nwire))
-                raw_orders[unit] = None
         for row in powers:
             ranges = [range(c + 1) if c else (0,) for c in row]
             for sub in itertools.product(*ranges):
-                raw_orders[sub] = None
-    else:
-        for row in powers:
-            raw_orders[row] = None
-    factorial_orders: dict[tuple[int, ...], None] = {}
-    for order in raw_orders:
-        ranges = [range(1, c + 1) if c else (0,) for c in order]
+                factorial_orders[sub] = None
+        return list(factorial_orders)
+    for row in powers:
+        ranges = [range(1, c + 1) if c else (0,) for c in row]
         for sub in itertools.product(*ranges):
             factorial_orders[sub] = None
     return list(factorial_orders)
@@ -1057,120 +1077,236 @@ def _combine_factorial_moments(
     if normalize and bool((weight.real <= 0).any()):
         raise ValueError('Normalized moments require a positive state weight')
     weight_real = weight.real
+    out_dtype = weight_real.dtype
     if normal_ordered:
         result = torch.stack([factorial_map[row].real for row in powers], dim=-1)
         return result / weight_real[:, None] if normalize else result
-    max_order = max((max(row, default=0) for row in powers), default=0)
-    stirling = _stirling_second(max_order)
-    raw_map: dict[tuple[int, ...], torch.Tensor] = {}
 
-    def eval_raw(order: tuple[int, ...]) -> torch.Tensor:
-        if order not in raw_map:
-            ranges = [range(1, c + 1) if c else (0,) for c in order]
+    acc_dtype = torch.float64 if weight_real.device.type != 'mps' else out_dtype
+    w_acc = weight_real.to(acc_dtype)
+    if not centered:
+        max_order = max((max(row, default=0) for row in powers), default=0)
+        stirling = _stirling_second(max_order)
+        raw_values = []
+        for row in powers:
+            ranges = [range(1, c + 1) if c else (0,) for c in row]
             acc = None
             for sub in itertools.product(*ranges):
                 coef = 1
-                for c, j in zip(order, sub, strict=True):
+                for c, j in zip(row, sub, strict=True):
                     if c:
                         coef *= stirling[c][j]
-                term = factorial_map[sub].real * coef
+                term = _scale_by_int(factorial_map[sub].real.to(acc_dtype), coef)
                 acc = term if acc is None else acc + term
-            raw_map[order] = acc
-        return raw_map[order]
-
-    if not centered:
-        result = torch.stack([eval_raw(row) for row in powers], dim=-1)
-        return result / weight_real[:, None] if normalize else result
+            assert acc is not None
+            raw_values.append(acc)
+        result = torch.stack(raw_values, dim=-1)
+        if normalize:
+            result = result / w_acc[:, None]
+        return result.to(out_dtype)
 
     nwire = len(powers[0])
-    safe_weight = torch.where(weight_real == 0, torch.ones_like(weight_real), weight_real)
-    means: dict[int, torch.Tensor] = {}
+    safe_weight = torch.where(w_acc == 0, torch.ones_like(w_acc), w_acc)
+    tables: dict[int, list[list[torch.Tensor]]] = {}
     for i in range(nwire):
-        if any(row[i] > 0 for row in powers):
+        max_i = max((row[i] for row in powers), default=0)
+        if max_i > 0:
             unit = tuple(1 if j == i else 0 for j in range(nwire))
-            means[i] = eval_raw(unit) / safe_weight
+            mean_i = factorial_map[unit].real.to(acc_dtype) / safe_weight
+            tables[i] = _shifted_stirling_table(max_i, mean_i)
     centered_values = []
     for row in powers:
         ranges = [range(c + 1) if c else (0,) for c in row]
         acc = None
         for sub in itertools.product(*ranges):
-            coef = 1
-            for c, r in zip(row, sub, strict=True):
+            term = factorial_map[sub].real.to(acc_dtype)
+            for i, (c, j) in enumerate(zip(row, sub, strict=True)):
                 if c:
-                    coef *= math.comb(c, r)
-            term = eval_raw(sub) * coef
-            for i, (c, r) in enumerate(zip(row, sub, strict=True)):
-                diff = c - r
-                if diff:
-                    term = term * (-means[i]) ** diff
+                    term = term * tables[i][c][j]
             acc = term if acc is None else acc + term
+        assert acc is not None
         centered_values.append(acc)
     result = torch.stack(centered_values, dim=-1)
-    return result / weight_real[:, None] if normalize else result
-
-
-def _photon_number_moments_from_raw(
-    second: torch.Tensor,
-    first: torch.Tensor,
-    weight: torch.Tensor,
-    *,
-    normal_ordered: bool = False,
-    centered: bool = True,
-    normalize: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Convert unnormalized raw 2nd and 1st photon-number moments to covariance, raw, or normal-ordered form."""
-    if not bool(torch.isfinite(weight).all()):
-        raise ValueError('Moments require a finite state weight')
-    if normalize and bool((weight.real <= 0).any()):
-        raise ValueError('Normalized moments require a positive state weight')
-    weight_real = weight.real
-    if normal_ordered:
-        second = second - first.diag_embed()
-    elif centered:
-        denominator = torch.where(weight_real == 0, torch.ones_like(weight_real), weight_real)
-        second = second - first.unsqueeze(-1) * (first / denominator[:, None]).unsqueeze(-2)
     if normalize:
-        second = second / weight_real[:, None, None]
-        first = first / weight_real[:, None]
-    return second, first
+        result = result / w_acc[:, None]
+    return result.to(out_dtype)
 
 
-def _gaussian_photon_number_moments_2nd(cov: torch.Tensor, mean: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute raw 2nd-order photon-number matrix and 1st-order mean for reduced ``xxpp`` Gaussian components."""
+def _gaussian_photon_number_moments_2nd(
+    cov: torch.Tensor, mean: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute ``(cov_n, g2_num, first)`` for reduced ``xxpp`` Gaussian components without vacuum cancellation."""
     nwire = cov.shape[-1] // 2
     scale = cov.new_tensor(dqp.hbar / (4 * dqp.kappa**2))
     v = (cov / scale).to(mean.dtype)
+    delta = v - torch.eye(2 * nwire, dtype=v.dtype, device=v.device)
     mu = mean.squeeze(-1) / scale.sqrt()
-    vx = v[..., :nwire, :nwire]
-    vp = v[..., nwire:, nwire:]
-    vxp = v[..., :nwire, nwire:]
-    vpx = v[..., nwire:, :nwire]
+    dx = delta[..., :nwire, :nwire]
+    dp = delta[..., nwire:, nwire:]
+    dxp = delta[..., :nwire, nwire:]
+    dpx = delta[..., nwire:, :nwire]
     mux = mu[..., :nwire]
     mup = mu[..., nwire:]
-    first = 0.25 * (vx.diagonal(dim1=-2, dim2=-1) + vp.diagonal(dim1=-2, dim2=-1) + mux.square() + mup.square() - 2)
-    frob_sq = vx.square() + vp.square() + vxp.square() + vpx.square()
+    first = 0.25 * (dx.diagonal(dim1=-2, dim2=-1) + dp.diagonal(dim1=-2, dim2=-1) + mux.square() + mup.square())
+    frob_sq = dx.square() + dp.square() + dxp.square() + dpx.square()
     disp = (
-        mux.unsqueeze(-1) * vx * mux.unsqueeze(-2)
-        + mux.unsqueeze(-1) * vxp * mup.unsqueeze(-2)
-        + mup.unsqueeze(-1) * vpx * mux.unsqueeze(-2)
-        + mup.unsqueeze(-1) * vp * mup.unsqueeze(-2)
+        mux.unsqueeze(-1) * dx * mux.unsqueeze(-2)
+        + mux.unsqueeze(-1) * dxp * mup.unsqueeze(-2)
+        + mup.unsqueeze(-1) * dpx * mux.unsqueeze(-2)
+        + mup.unsqueeze(-1) * dp * mup.unsqueeze(-2)
     )
-    eye = torch.eye(nwire, dtype=v.dtype, device=v.device)
-    cov_n = 0.125 * frob_sq + 0.25 * disp - 0.25 * eye
-    raw_second = cov_n + first.unsqueeze(-1) * first.unsqueeze(-2)
-    return raw_second, first
+    excess_corr = 0.125 * frob_sq + 0.25 * disp
+    cov_n = excess_corr + first.diag_embed()
+    g2_num = excess_corr + first.unsqueeze(-1) * first.unsqueeze(-2)
+    return cov_n, g2_num, first
+
+
+def _ladder_photon_number_moments_2nd(
+    mat_a: torch.Tensor, vec_b: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute ``(cov_n, g2_num, first)`` from normal-ordered ``(a^+, a)`` generating parameters ``(mat_a, vec_b)``."""
+    nwire = vec_b.shape[-1] // 2
+    a_ss = mat_a[..., :nwire, :nwire]
+    a_st = mat_a[..., :nwire, nwire:]
+    a_ts = mat_a[..., nwire:, :nwire]
+    a_tt = mat_a[..., nwire:, nwire:]
+    b_s = vec_b[..., :nwire]
+    b_t = vec_b[..., nwire:]
+    first = a_st.diagonal(dim1=-2, dim2=-1) + b_s * b_t
+    excess_corr = (
+        a_ss * a_tt
+        + a_st * a_ts
+        + a_ss * (b_t.unsqueeze(-1) * b_t.unsqueeze(-2))
+        + a_tt * (b_s.unsqueeze(-1) * b_s.unsqueeze(-2))
+        + a_st * (b_t.unsqueeze(-1) * b_s.unsqueeze(-2))
+        + a_ts * (b_s.unsqueeze(-1) * b_t.unsqueeze(-2))
+    )
+    cov_n = excess_corr + first.diag_embed()
+    g2_num = excess_corr + first.unsqueeze(-1) * first.unsqueeze(-2)
+    return cov_n, g2_num, first
 
 
 def _gaussian_ladder_normal_params(cov: torch.Tensor, mean: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Build normal-ordered ladder generating parameters ``(mat_a, vec_b)`` in ``(a^+, a)`` order."""
     nwire = cov.shape[-1] // 2
-    cov_ladder = quadrature_to_ladder(cov)
-    eye = torch.eye(2 * nwire, dtype=cov_ladder.dtype, device=cov_ladder.device)
-    normal = cov_ladder - 0.5 * eye
+    scale = cov.new_tensor(dqp.hbar / (4 * dqp.kappa**2))
+    delta = (cov / scale - torch.eye(2 * nwire, dtype=cov.dtype, device=cov.device)) + 0j
+    identity = torch.eye(nwire, dtype=delta.dtype, device=delta.device)
+    omega = torch.cat([torch.cat([identity, identity * 1j], dim=-1), torch.cat([identity, identity * -1j], dim=-1)])
+    normal = 0.25 * (omega @ delta @ omega.mH)
     mat_a = torch.cat([normal[..., nwire:, :], normal[..., :nwire, :]], dim=-2)
     mean_ladder = quadrature_to_ladder(mean).squeeze(-1)
     vec_b = torch.cat([mean_ladder[..., nwire:], mean_ladder[..., :nwire]], dim=-1)
     return mat_a, vec_b
+
+
+def _gaussian_cumulant_photon_moments(
+    mat_a: torch.Tensor,
+    vec_b: torch.Tensor,
+    powers: list[tuple[int, ...]],
+    *,
+    centered: bool,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Evaluate raw or centered Gaussian photon-number moments via cumulants without mean-power cancellation."""
+    nwire = vec_b.shape[-1] // 2
+    batch = mat_a.shape[0]
+    active = [i for i in range(nwire) if any(row[i] > 0 for row in powers)]
+    if not active:
+        return mat_a.real.new_ones(batch, len(powers), dtype=out_dtype)
+
+    acc_real = torch.float64 if mat_a.device.type != 'mps' else out_dtype
+    acc_complex = torch.complex128 if acc_real == torch.float64 else torch.complex64
+    idx = active + [i + nwire for i in active]
+    a_act = mat_a[..., idx, :][..., idx].to(acc_complex)
+    b_act = vec_b[..., idx].to(acc_complex)
+    nact = len(active)
+    reduced_powers = [tuple(row[i] for i in active) for row in powers]
+
+    needed: set[tuple[int, ...]] = set()
+    for row in reduced_powers:
+        for sub in itertools.product(*(range(c + 1) if c else (0,) for c in row)):
+            needed.add(sub)
+    zero = (0,) * nact
+
+    g_mats = []
+    be_vecs = []
+    for i in range(nact):
+        g = a_act.new_zeros(batch, 2 * nact, 2 * nact)
+        g[..., :, i] = a_act[..., :, i + nact]
+        g[..., :, i + nact] = a_act[..., :, i]
+        g_mats.append(g)
+        be = b_act.new_zeros(batch, 2 * nact)
+        be[..., i] = b_act[..., i + nact]
+        be[..., i + nact] = b_act[..., i]
+        be_vecs.append(be)
+
+    eye = torch.eye(2 * nact, dtype=acc_complex, device=a_act.device).expand(batch, -1, -1)
+    p_mat: dict[tuple[int, ...], torch.Tensor] = {zero: eye}
+    fac_cum: dict[tuple[int, ...], torch.Tensor] = {}
+    for r in sorted(needed, key=sum):
+        deg = sum(r)
+        if deg == 0:
+            continue
+        p_r = None
+        disp_r = None
+        for i, c in enumerate(r):
+            if c:
+                prev = r[:i] + (c - 1,) + r[i + 1 :]
+                p_prev = p_mat[prev]
+                term_p = c * (p_prev @ g_mats[i])
+                p_r = term_p if p_r is None else p_r + term_p
+                term_d = (0.5 * c) * torch.einsum('bi,bij,bj->b', be_vecs[i], p_prev, b_act)
+                disp_r = term_d if disp_r is None else disp_r + term_d
+        assert p_r is not None and disp_r is not None
+        p_mat[r] = p_r
+        tr_r = p_r.diagonal(dim1=-2, dim2=-1).sum(-1) / (2 * deg)
+        fac_cum[r] = (tr_r + disp_r).real
+
+    max_ord = max((max(row, default=0) for row in reduced_powers), default=0)
+    stirling = _stirling_second(max_ord)
+    cum: dict[tuple[int, ...], torch.Tensor] = {}
+    for r in sorted(needed, key=sum):
+        deg = sum(r)
+        if deg == 0:
+            continue
+        if centered and deg == 1:
+            cum[r] = a_act.real.new_zeros(batch)
+            continue
+        ranges = [range(1, c + 1) if c else (0,) for c in r]
+        acc = None
+        for m in itertools.product(*ranges):
+            coef = 1
+            for c, j in zip(r, m, strict=True):
+                if c:
+                    coef *= stirling[c][j]
+            term = _scale_by_int(fac_cum[m], coef)
+            acc = term if acc is None else acc + term
+        assert acc is not None
+        cum[r] = acc
+
+    mom: dict[tuple[int, ...], torch.Tensor] = {zero: a_act.real.new_ones(batch)}
+    for r in sorted(needed, key=sum):
+        if sum(r) == 0:
+            continue
+        p = next(i for i, c in enumerate(r) if c)
+        r_prime = r[:p] + (r[p] - 1,) + r[p + 1 :]
+        ranges = [range(c + 1) if c else (0,) for c in r_prime]
+        acc = None
+        for q in itertools.product(*ranges):
+            q_plus = q[:p] + (q[p] + 1,) + q[p + 1 :]
+            if centered and sum(q_plus) == 1:
+                continue
+            rem = tuple(a - b for a, b in zip(r_prime, q, strict=True))
+            coef = 1
+            for a, b in zip(r_prime, q, strict=True):
+                if a:
+                    coef *= math.comb(a, b)
+            term = _scale_by_int(cum[q_plus] * mom[rem], coef)
+            acc = term if acc is None else acc + term
+        mom[r] = a_act.real.new_zeros(batch) if acc is None else acc
+
+    return torch.stack([mom[row] for row in reduced_powers], dim=-1).to(out_dtype)
 
 
 def photon_number_moments_gaussian(
@@ -1195,20 +1331,22 @@ def photon_number_moments_gaussian(
     indices = wires + [wire + nmode for wire in wires]
     cov = cov[..., indices, :][..., indices]
     mean = mean[..., indices, :]
-    weight = cov.new_ones(batch)
     if powers is None:
-        raw_second, first = _gaussian_photon_number_moments_2nd(cov, mean)
-        return _photon_number_moments_from_raw(
-            raw_second, first, weight, normal_ordered=normal_ordered, centered=centered, normalize=normalize
-        )
-    factorial_orders = _required_factorial_orders(powers, normal_ordered=normal_ordered, centered=centered)
+        cov_n, g2_num, first = _gaussian_photon_number_moments_2nd(cov, mean)
+        if normal_ordered:
+            return g2_num, first
+        if centered:
+            return cov_n, first
+        return g2_num + first.diag_embed(), first
     mat_a, vec_b = _gaussian_ladder_normal_params(cov, mean)
+    if not normal_ordered:
+        return _gaussian_cumulant_photon_moments(mat_a, vec_b, powers, centered=centered, out_dtype=cov.dtype)
+    factorial_orders = _required_factorial_orders(powers, normal_ordered=True, centered=False)
     paired = [order + order for order in factorial_orders]
     vals = _wick_moments(mat_a, vec_b, paired)
     fmap = {order: vals[..., idx] for idx, order in enumerate(factorial_orders)}
-    return _combine_factorial_moments(
-        fmap, powers, weight, normal_ordered=normal_ordered, centered=centered, normalize=normalize
-    )
+    weight = cov.new_ones(batch)
+    return _combine_factorial_moments(fmap, powers, weight, normal_ordered=True, centered=False, normalize=normalize)
 
 
 def photon_number_moments_bosonic(
@@ -1240,23 +1378,44 @@ def photon_number_moments_bosonic(
     mean = mean[..., indices, :].reshape(batch * ncomb, 2 * len(wires), 1)
     total_weight = weight.sum(-1).real
     if powers is None:
-        raw_c, first_c = _gaussian_photon_number_moments_2nd(cov, mean)
-        raw_c = raw_c.reshape(batch, ncomb, len(wires), len(wires))
+        if not bool(torch.isfinite(total_weight).all()):
+            raise ValueError('Moments require a finite state weight')
+        if normalize and bool((total_weight <= 0).any()):
+            raise ValueError('Normalized moments require a positive state weight')
+        cov_c, g2_c, first_c = _gaussian_photon_number_moments_2nd(cov, mean)
+        cov_c = cov_c.reshape(batch, ncomb, len(wires), len(wires))
+        g2_c = g2_c.reshape(batch, ncomb, len(wires), len(wires))
         first_c = first_c.reshape(batch, ncomb, len(wires))
-        raw_second = (raw_c * weight[..., None, None]).sum(1).real
         first = (first_c * weight[..., None]).sum(1).real
-        return _photon_number_moments_from_raw(
-            raw_second, first, total_weight, normal_ordered=normal_ordered, centered=centered, normalize=normalize
-        )
+        if normal_ordered:
+            second = (g2_c * weight[..., None, None]).sum(1).real
+        elif centered:
+            denom = torch.where(total_weight == 0, torch.ones_like(total_weight), total_weight)
+            mean_norm = first / denom[:, None]
+            diff = first_c - mean_norm[:, None, :]
+            second = ((cov_c + diff.unsqueeze(-1) * diff.unsqueeze(-2)) * weight[..., None, None]).sum(1).real
+        else:
+            raw_c = g2_c + first_c.diag_embed()
+            second = (raw_c * weight[..., None, None]).sum(1).real
+        if normalize:
+            second = second / total_weight[:, None, None]
+            first = first / total_weight[:, None]
+        return second, first
     factorial_orders = _required_factorial_orders(powers, normal_ordered=normal_ordered, centered=centered)
+    out_dtype = cov.dtype
+    acc_real = torch.float64 if (not normal_ordered and cov.device.type != 'mps') else out_dtype
+    acc_complex = torch.complex128 if acc_real == torch.float64 else torch.complex64
     mat_a, vec_b = _gaussian_ladder_normal_params(cov, mean)
+    mat_a = mat_a.to(acc_complex)
+    vec_b = vec_b.to(acc_complex)
+    weight_e = weight.to(acc_complex if weight.is_complex() else acc_real)
     paired = [order + order for order in factorial_orders]
     vals = _wick_moments(mat_a, vec_b, paired).reshape(batch, ncomb, len(factorial_orders))
-    weighted = (vals * weight[..., None]).sum(1)
+    weighted = (vals * weight_e[..., None]).sum(1)
     fmap = {order: weighted[..., idx] for idx, order in enumerate(factorial_orders)}
     return _combine_factorial_moments(
-        fmap, powers, total_weight, normal_ordered=normal_ordered, centered=centered, normalize=normalize
-    )
+        fmap, powers, total_weight.to(acc_real), normal_ordered=normal_ordered, centered=centered, normalize=normalize
+    ).to(out_dtype)
 
 
 def photon_number_moments_fock(
@@ -1291,52 +1450,90 @@ def photon_number_moments_fock(
         raise ValueError('Moments require a finite state weight')
     if normalize and bool((weight <= 0).any()):
         raise ValueError('Normalized moments require a positive state weight')
-    num = torch.arange(cutoff, dtype=prob.dtype, device=prob.device)
+    out_dtype = prob.dtype
+    acc_dtype = torch.float64 if prob.device.type != 'mps' else out_dtype
+    num = torch.arange(cutoff, dtype=out_dtype, device=prob.device)
 
     def marginal(active: list[int]) -> torch.Tensor:
         traced = [axis + 1 for axis in range(nwire) if axis not in active]
         return prob.sum(dim=traced) if traced else prob
 
     first = torch.stack([(marginal([i]) * num).sum(-1) for i in range(nwire)], dim=-1)
-    if powers is None:
-        raw_second = prob.new_zeros(prob.shape[0], nwire, nwire)
-        num_sq = num.square()
-        for i in range(nwire):
-            raw_second[:, i, i] = (marginal([i]) * num_sq).sum(-1)
-            for j in range(i + 1, nwire):
-                p_ij = marginal([i, j])
-                val = (p_ij * (num[:, None] * num[None, :])).sum(dim=(-2, -1))
-                raw_second[:, i, j] = val
-                raw_second[:, j, i] = val
-        return _photon_number_moments_from_raw(
-            raw_second, first, weight, normal_ordered=normal_ordered, centered=centered, normalize=normalize
-        )
-
     safe_weight = torch.where(weight == 0, torch.ones_like(weight), weight)
     means = first / safe_weight[:, None]
+    if powers is None:
+        second = prob.new_zeros(prob.shape[0], nwire, nwire)
+        if normal_ordered:
+            num_fac2 = num * (num - 1)
+            for i in range(nwire):
+                second[:, i, i] = (marginal([i]) * num_fac2).sum(-1)
+                for j in range(i + 1, nwire):
+                    val = (marginal([i, j]) * (num[:, None] * num[None, :])).sum(dim=(-2, -1))
+                    second[:, i, j] = val
+                    second[:, j, i] = val
+        elif centered:
+            diffs = [num[None, :] - means[:, i : i + 1] for i in range(nwire)]
+            for i in range(nwire):
+                second[:, i, i] = (marginal([i]) * diffs[i].square()).sum(-1)
+                for j in range(i + 1, nwire):
+                    val = (marginal([i, j]) * (diffs[i][:, :, None] * diffs[j][:, None, :])).sum(dim=(-2, -1))
+                    second[:, i, j] = val
+                    second[:, j, i] = val
+        else:
+            num_sq = num.square()
+            for i in range(nwire):
+                second[:, i, i] = (marginal([i]) * num_sq).sum(-1)
+                for j in range(i + 1, nwire):
+                    val = (marginal([i, j]) * (num[:, None] * num[None, :])).sum(dim=(-2, -1))
+                    second[:, i, j] = val
+                    second[:, j, i] = val
+        if normalize:
+            second = second / weight[:, None, None]
+            first = first / weight[:, None]
+        return second, first
+
+    num_acc = torch.arange(cutoff, dtype=acc_dtype, device=prob.device)
+    means_acc = means.to(acc_dtype)
     values = []
     for row in powers:
         active = [i for i, k in enumerate(row) if k > 0]
         if not active:
-            values.append(weight)
+            values.append(weight.to(acc_dtype))
             continue
-        p_act = marginal(active)
+        p_act = marginal(active).to(acc_dtype)
         for wire in reversed(active):
             k = row[wire]
+            reduce_dims = tuple(range(p_act.ndim - 1))
+            support = (p_act != 0).any(dim=reduce_dims)
+            if not bool(support.any()):
+                p_act = p_act.sum(dim=-1) * 0
+                continue
+            idx = support.nonzero(as_tuple=False).flatten()
+            p_sub = p_act.index_select(-1, idx)
+            n_sub = num_acc.index_select(0, idx)
+            nonzero = p_sub != 0
             if normal_ordered:
-                factor = torch.ones_like(num)
+                n_bc = n_sub.reshape([1] * (p_sub.ndim - 1) + [-1]).expand_as(p_sub)
+                n_safe = torch.where(nonzero, n_bc, torch.zeros_like(n_bc))
+                factor = torch.ones_like(n_safe)
                 for m in range(k):
-                    factor = factor * (num - m)
-                p_act = (p_act * factor).sum(dim=-1)
+                    factor = factor * (n_safe - m)
+                factor = torch.where(nonzero, factor, torch.zeros_like(factor))
+                p_act = (p_sub * factor).sum(dim=-1)
             elif centered:
-                factor = (num[None, :] - means[:, wire : wire + 1]) ** k
-                shape = [p_act.shape[0]] + [1] * (p_act.ndim - 2) + [cutoff]
-                p_act = (p_act * factor.reshape(shape)).sum(dim=-1)
+                shape = [p_sub.shape[0]] + [1] * (p_sub.ndim - 2) + [idx.numel()]
+                diff = (n_sub[None, :] - means_acc[:, wire : wire + 1]).reshape(shape).expand_as(p_sub)
+                diff_safe = torch.where(nonzero, diff, torch.zeros_like(diff))
+                p_act = (p_sub * (diff_safe**k)).sum(dim=-1)
             else:
-                p_act = (p_act * (num**k)).sum(dim=-1)
+                n_bc = n_sub.reshape([1] * (p_sub.ndim - 1) + [-1]).expand_as(p_sub)
+                n_safe = torch.where(nonzero, n_bc, torch.zeros_like(n_bc))
+                p_act = (p_sub * (n_safe**k)).sum(dim=-1)
         values.append(p_act)
     result = torch.stack(values, dim=-1)
-    return result / weight[:, None] if normalize else result
+    if normalize:
+        result = result / weight.to(acc_dtype)[:, None]
+    return result.to(out_dtype)
 
 
 def _fock_annihilation_means(
