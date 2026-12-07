@@ -25,7 +25,7 @@ It facilitates the easy construction of hybrid quantum-classical models, enablin
 - **User-Friendly API Design**:
 The API is designed to be simple and intuitive, making it easy to initialize quantum neural networks and providing flexibility in data encoding.
 - **Photonic Quantum Computing Simulation**:
-The Photonic module includes Fock, Gaussian and Bosonic backends, catering to different simulation needs in photonic quantum computing.
+The Photonic module includes Fock, Gaussian, Bosonic and Bargmann backends, catering to different simulation needs in photonic quantum computing.
 It comes with built-in optimizers to support on-chip training of photonic quantum circuits.
 - **Large-Scale Quantum Circuit Simulation**:
 Leveraging tensor network techniques, DeepQuantum enables approximate simulation of circuits with over 100 qubits on a single laptop.
@@ -40,6 +40,7 @@ The first framework to support algorithm design and mapping for time-domain-mult
 
 DeepQuantum requires **PyTorch 2**.
 We recommend installing it manually first to ensure compatibility with your system and CUDA version.
+For `torch.linalg.solve` with `complex64` inputs on Apple GPUs (MPS), we recommend PyTorch 2.15.0.
 
 0. **(Optional)** Install [uv](https://docs.astral.sh/uv/getting-started/installation/).
 We strongly recommend using `uv` instead of standard `pip` for lightning-fast package installations.
@@ -309,10 +310,6 @@ If you use DeepQuantum in your research, please cite [our paper](https://arxiv.o
   year={2025}
 }
 ```
-
-# Star History
-
-[![Stargazers over time](https://starchart.cc/TuringQ/deepquantum.svg?variant=adaptive)](https://starchart.cc/TuringQ/deepquantum)
 
 # License
 

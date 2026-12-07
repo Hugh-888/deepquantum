@@ -1,0 +1,1113 @@
+r"""Bargmann mathematical representations and numerical helpers.
+
+Quantum states live in :mod:`deepquantum.photonic.state`. This module supplies
+polynomial-exponential algebra, Fock readout, Gaussian conversion and conditional projection.
+Concrete gate and channel representations live with their operation classes.
+
+Variables use free axes followed by auxiliary axes. Density kernels use ket variables
+before bra variables. Operator kernels use output variables before input variables.
+"""
+
+import math
+from collections.abc import Iterator
+from functools import lru_cache
+
+import torch
+from torch.nn import functional
+
+import deepquantum.photonic as dqp
+
+from .qmath import _wick_moments, fock_combinations, quadrature_to_ladder
+
+# Working-set bound for recurrence indices, coefficients and intermediates.
+_max_work_bytes = 256 * 1024**2
+
+
+class BargmannPolyExp:
+    r"""A finite sum of polynomial-exponential Bargmann functions.
+
+    A :class:`BargmannPolyExp` represents the function
+
+    .. math::
+
+        \begin{aligned}
+            F(z) &= \sum_l P_l(z)\,
+                \exp\!\left(\frac12 z^T A^{(l)}_{zz}z + b^{(l)T}_z z\right), \\[6pt]
+            P_l(z) &= \sum_k c^{(l)}_k\,
+                G_k\!\left(A^{(l)}_{yy},\,b^{(l)}_y + A^{(l)}_{yz}z\right).
+        \end{aligned}
+
+    Here :math:`z` are the ``nfree`` free complex variables and :math:`y` are auxiliary
+    variables that are differentiated at :math:`y=0`. The renormalized Hermite tensor
+    :math:`G_k` is defined by
+
+    .. math::
+
+        \exp\!\left(\frac12 y^T A y + \beta^T y\right)
+        = \sum_k G_k(A,\beta)\,\frac{y^k}{\sqrt{k!}}.
+
+    Thus ``coeff_c`` pairs directly with Fock coefficients. A Gaussian kernel is the special
+    case with no auxiliary variables.
+
+    Each auxiliary axis of ``coeff_c`` specifies the derivative order for one variable.
+    Entry ``coeff_c[batch, term, k0, k1, ...]`` multiplies
+    :math:`\prod_j \partial_{y_j}^{k_j}/\sqrt{k_j!}`, evaluated at :math:`y=0`.
+    Variable :math:`y_j` occupies index ``nfree + j`` in ``mat_a`` and ``vec_b``.
+
+    Conventions:
+
+    * ``A`` is complex symmetric. Quadratic forms use the transpose, not the adjoint.
+    * Variables are ordered as all free variables followed by all auxiliary variables.
+    * Axis layout: ``mat_a (B, L, N, N)``, ``vec_b (B, L, N)``, ``coeff_c (B, L, *aux_shape)``, where ``B`` is
+      the batch axis and ``L`` the axis of a coherent linear superposition (summed over).
+    * Integrals use the Bargmann measure :math:`d\mu(z)=e^{-|z|^2}d^2z/\pi`.
+
+    Algebraic operations do not modify input coefficients in place.
+    Auxiliary axes of length one represent substitution at zero and are eliminated.
+
+    Parameters must be finite. Symmetry is checked against the transpose (not the
+    conjugate transpose), with absolute and relative tolerances of 100 dtype eps.
+
+    Args:
+        mat_a: Complex symmetric tensor of shape ``(B, L, N, N)``.
+        vec_b: Complex tensor of shape ``(B, L, N)``.
+        coeff_c: Complex tensor of shape ``(B, L, *aux_shape)`` with one axis per auxiliary variable.
+    """
+
+    def __init__(self, mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor) -> None:
+        if mat_a.ndim != 4 or mat_a.shape[-1] != mat_a.shape[-2]:
+            raise ValueError('mat_a must have shape (B, L, N, N)')
+        nvar = mat_a.shape[-1]
+        if vec_b.shape != mat_a.shape[:-1]:
+            raise ValueError('vec_b must have shape (B, L, N), matching mat_a')
+        if coeff_c.ndim < 2 or coeff_c.shape[:2] != mat_a.shape[:2]:
+            raise ValueError('coeff_c must have shape (B, L, *aux_shape), matching mat_a')
+        if coeff_c.ndim - 2 > nvar or any(size == 0 for size in coeff_c.shape):
+            raise ValueError('coeff_c must have nonempty axes, with at most one auxiliary axis per variable')
+        if not (mat_a.is_complex() and mat_a.dtype == vec_b.dtype == coeff_c.dtype):
+            raise ValueError('mat_a, vec_b and coeff_c must share one complex dtype')
+        if not mat_a.device == vec_b.device == coeff_c.device:
+            raise ValueError('mat_a, vec_b and coeff_c must be on the same device')
+        for name, value in (('mat_a', mat_a), ('vec_b', vec_b), ('coeff_c', coeff_c)):
+            if not bool(torch.isfinite(value).all()):
+                raise ValueError(f'{name} must contain only finite values')
+        tolerance = 100 * torch.finfo(mat_a.real.dtype).eps
+        if not torch.allclose(mat_a, mat_a.mT, atol=tolerance, rtol=tolerance):
+            raise ValueError('mat_a must be complex symmetric (mat_a == mat_a.T), not necessarily Hermitian')
+        self._set_tensors(mat_a, vec_b, coeff_c)
+
+    @classmethod
+    def _from_tensors(cls, mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor) -> 'BargmannPolyExp':
+        """Construct an internal result whose tensor layout and dtype are already established."""
+        result = cls.__new__(cls)
+        result._set_tensors(mat_a, vec_b, coeff_c)
+        return result
+
+    def _set_tensors(self, mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor) -> None:
+        """Store coefficients, eliminating auxiliary variables with only a zeroth derivative."""
+        aux_shape = coeff_c.shape[2:]
+        if 1 in aux_shape:
+            nfree = mat_a.shape[-1] - len(aux_shape)
+            keep = list(range(nfree)) + [nfree + i for i, size in enumerate(aux_shape) if size > 1]
+            mat_a = mat_a[..., keep, :][..., keep]
+            vec_b = vec_b[..., keep]
+            coeff_c = coeff_c[(slice(None), slice(None), *(0 if size == 1 else slice(None) for size in aux_shape))]
+        self.mat_a, self.vec_b, self.coeff_c = mat_a, vec_b, coeff_c
+
+    @property
+    def nfree(self) -> int:
+        """Number of free variables, excluding the auxiliary derivative variables."""
+        return self.nvar - self.naux
+
+    @property
+    def batch_size(self) -> int:
+        """Size of the batch axis."""
+        return self.mat_a.shape[0]
+
+    @property
+    def nlin(self) -> int:
+        """Number of terms in the linear superposition."""
+        return self.mat_a.shape[1]
+
+    @property
+    def nvar(self) -> int:
+        """Total number of variables."""
+        return self.mat_a.shape[-1]
+
+    @property
+    def naux(self) -> int:
+        """Number of auxiliary variables."""
+        return self.coeff_c.ndim - 2
+
+    @property
+    def aux_shape(self) -> tuple[int, ...]:
+        """Shape of the auxiliary axes of ``coeff_c``."""
+        return tuple(self.coeff_c.shape[2:])
+
+    @property
+    def dtype(self) -> torch.dtype:
+        """Complex dtype."""
+        return self.mat_a.dtype
+
+    @property
+    def device(self) -> torch.device:
+        """Device."""
+        return self.mat_a.device
+
+    def to(self, dtype: torch.dtype | None = None, device: torch.device | str | None = None) -> 'BargmannPolyExp':
+        """Convert the complex dtype or device, returning self if neither changes."""
+        if dtype is not None and not dtype.is_complex:
+            raise ValueError('Bargmann coefficients require a complex dtype')
+        if (dtype is None or dtype == self.dtype) and (device is None or torch.device(device) == self.device):
+            return self
+        return BargmannPolyExp._from_tensors(
+            self.mat_a.to(device=device, dtype=dtype),
+            self.vec_b.to(device=device, dtype=dtype),
+            self.coeff_c.to(device=device, dtype=dtype),
+        )
+
+    def expand_batch(self, batch: int) -> 'BargmannPolyExp':
+        """Broadcast a batch axis of size 1 to ``batch``."""
+        if self.batch_size == batch:
+            return self
+        if self.batch_size != 1:
+            raise ValueError(f'Cannot broadcast batch size {self.batch_size} to {batch}')
+        return BargmannPolyExp._from_tensors(
+            self.mat_a.expand(batch, *self.mat_a.shape[1:]),
+            self.vec_b.expand(batch, *self.vec_b.shape[1:]),
+            self.coeff_c.expand(batch, *self.coeff_c.shape[1:]),
+        )
+
+    def conj(self) -> 'BargmannPolyExp':
+        r"""Complex-conjugate all coefficients, giving the kernel :math:`F^\#` of the bra side."""
+        return BargmannPolyExp._from_tensors(self.mat_a.conj(), self.vec_b.conj(), self.coeff_c.conj())
+
+    def reorder(self, perm: list[int]) -> 'BargmannPolyExp':
+        """Reorder free variables: new variable ``i`` is old variable ``perm[i]``."""
+        if sorted(perm) != list(range(self.nfree)):
+            raise ValueError('perm must be a permutation of the free variables')
+        if list(perm) == list(range(self.nfree)):
+            return self
+        idx = torch.tensor(list(perm) + list(range(self.nfree, self.nvar)), dtype=torch.long, device=self.device)
+        mat_a = self.mat_a[..., idx, :][..., :, idx]
+        vec_b = self.vec_b[..., idx]
+        return BargmannPolyExp._from_tensors(mat_a, vec_b, self.coeff_c)
+
+    def tensor_product(self, other: 'BargmannPolyExp') -> 'BargmannPolyExp':
+        """Tensor product ``F(x) G(y)``.
+
+        Free variables of ``self`` come first, then those of ``other``. Auxiliary variables follow
+        in the same order. Batches broadcast and superposition axes form an outer product.
+        """
+        if self.dtype != other.dtype or self.device != other.device:
+            raise ValueError('Tensor product requires a common dtype and device')
+        batch = max(self.batch_size, other.batch_size)
+        f, g = self.expand_batch(batch), other.expand_batch(batch)
+        l1, l2 = f.nlin, g.nlin
+        n1, n2 = f.nvar, g.nvar
+        mat_a = f.mat_a.new_zeros(batch, l1, l2, n1 + n2, n1 + n2)
+        mat_a[..., :n1, :n1] = f.mat_a[:, :, None]
+        mat_a[..., n1:, n1:] = g.mat_a[:, None]
+        vec_b = torch.cat([f.vec_b[:, :, None].expand(-1, -1, l2, -1), g.vec_b[:, None].expand(-1, l1, -1, -1)], dim=-1)
+        d1, d2 = f.aux_shape, g.aux_shape
+        coeff_c = f.coeff_c.reshape(batch, l1, 1, *d1, *([1] * len(d2))) * g.coeff_c.reshape(
+            batch, 1, l2, *([1] * len(d1)), *d2
+        )
+        mat_a = mat_a.reshape(batch, l1 * l2, n1 + n2, n1 + n2)
+        vec_b = vec_b.reshape(batch, l1 * l2, n1 + n2)
+        # Move the right free variables ahead of the left auxiliary variables when both are present.
+        if f.naux and g.nfree:
+            end_free = n1 + g.nfree
+            order = (
+                list(range(f.nfree))
+                + list(range(n1, end_free))
+                + list(range(f.nfree, n1))
+                + list(range(end_free, n1 + n2))
+            )
+            idx = torch.tensor(order, dtype=torch.long, device=f.device)
+            mat_a = mat_a[..., idx[:, None], idx]
+            vec_b = vec_b[..., idx]
+        return BargmannPolyExp._from_tensors(mat_a, vec_b, coeff_c.reshape(batch, l1 * l2, *d1, *d2))
+
+    def contract(self, pairs: list[tuple[int, int]]) -> 'BargmannPolyExp':
+        """Integrate pairs of free variables with the Bargmann measure.
+
+        The remaining free variables keep their relative order.
+        """
+        if any(i >= self.nfree or j >= self.nfree for i, j in pairs):
+            raise ValueError('Only free variables can be integrated')
+        batch, nlin, nvar = self.batch_size, self.nlin, self.nvar
+        mat_a = self.mat_a.reshape(batch * nlin, nvar, nvar)
+        vec_b = self.vec_b.reshape(batch * nlin, nvar)
+        mat_a, vec_b, factor, _ = gaussian_contract(mat_a, vec_b, pairs)
+        nkeep = mat_a.shape[-1]
+        coeff_c = self.coeff_c * factor.reshape(batch, nlin, *([1] * self.naux))
+        return BargmannPolyExp._from_tensors(
+            mat_a.reshape(batch, nlin, nkeep, nkeep), vec_b.reshape(batch, nlin, nkeep), coeff_c
+        )
+
+    def to_fock(self, cutoffs: tuple[int, ...]) -> torch.Tensor:
+        r"""Fock coefficients :math:`\psi_n=\sum_k c_k G_{(n,k)}(A,b)`, summed over the superposition axis.
+
+        Args:
+            cutoffs: Output dimension of each free variable.
+
+        Returns:
+            Tensor of shape ``(B, *cutoffs)``.
+        """
+        cutoffs = tuple(int(x) for x in cutoffs)
+        if len(cutoffs) != self.nfree or any(x < 1 for x in cutoffs):
+            raise ValueError('One positive cutoff is required for each free variable')
+        batch, nlin, nvar = self.batch_size, self.nlin, self.nvar
+        aux_shape = self.aux_shape
+        bounds = cutoffs + aux_shape
+        ones = self.mat_a.new_ones(batch * nlin)
+        # Explicit sizes: with no variables left (nvar == 0) a reshape with -1 would be ambiguous.
+        mat_a = self.mat_a.reshape(batch * nlin, nvar, nvar)
+        vec_b = self.vec_b.reshape(batch * nlin, nvar)
+        g = _fock_coefficients(mat_a, vec_b, ones, bounds)
+        g = g.reshape(batch, nlin, *bounds)
+        coeff_c = self.coeff_c.reshape(batch, nlin, *([1] * self.nfree), *aux_shape)
+        g = g * coeff_c
+        if aux_shape:
+            g = g.sum(dim=tuple(range(2 + self.nfree, 2 + self.nfree + self.naux)))
+        return g.sum(1)
+
+    def evaluate(self) -> torch.Tensor:
+        """Value after eliminating all free variables, shape ``(B,)``."""
+        if self.nfree:
+            raise ValueError('evaluate() requires all free variables to be integrated')
+        return self.to_fock(())
+
+    def __repr__(self) -> str:
+        return (
+            f'BargmannPolyExp(batch={self.batch_size}, nlin={self.nlin}, nfree={self.nfree}, '
+            f'aux_shape={self.aux_shape}, dtype={self.dtype})'
+        )
+
+
+# State and gate conversions
+
+
+def fock_to_bargmann(tensor: torch.Tensor, nvar: int) -> BargmannPolyExp:
+    r"""Represent a batched Fock tensor with ``nvar`` axes exactly.
+
+    Use ``coeff_c`` equal to the Fock tensor and
+
+    .. math::
+
+        A = \begin{pmatrix} 0 & I \\ I & 0 \end{pmatrix},
+        \qquad b = 0,
+        \qquad F(z) = \sum_n c_n\frac{z^n}{\sqrt{n!}}.
+
+    Args:
+        tensor: Complex tensor of shape ``(B, d_1, ..., d_nvar)``.
+        nvar: Number of Fock axes (free variables).
+    """
+    if tensor.ndim != nvar + 1:
+        raise ValueError('The Fock tensor must have a batch axis plus one axis per variable')
+    if not tensor.is_complex() or not bool(torch.isfinite(tensor).all()):
+        raise ValueError('Fock coefficients must be finite complex values')
+    eye = torch.eye(nvar, dtype=tensor.dtype, device=tensor.device)
+    zero = torch.zeros_like(eye)
+    mat_a = torch.cat([torch.cat([zero, eye], -1), torch.cat([eye, zero], -1)], -2)
+    batch = tensor.shape[0]
+    mat_a = mat_a.expand(batch, 1, 2 * nvar, 2 * nvar)
+    vec_b = tensor.new_zeros(batch, 1, 2 * nvar)
+    return BargmannPolyExp._from_tensors(mat_a, vec_b, tensor.unsqueeze(1))
+
+
+def vacuum_bargmann(
+    nvar: int, dtype: torch.dtype = torch.cfloat, device: torch.device | str | None = None
+) -> BargmannPolyExp:
+    """Get the vacuum kernel :math:`F=1` on ``nvar`` free variables.
+
+    Args:
+        nvar: The number of free variables, one per mode for a ket or two per mode for a density operator.
+        dtype: The complex dtype of the coefficients. Default: ``torch.cfloat``
+        device: The device of the coefficients. Default: ``None``
+    """
+    mat_a = torch.zeros(1, 1, nvar, nvar, dtype=dtype, device=device)
+    vec_b = torch.zeros(1, 1, nvar, dtype=dtype, device=device)
+    coeff_c = torch.ones(1, 1, dtype=dtype, device=device)
+    return BargmannPolyExp._from_tensors(mat_a, vec_b, coeff_c)
+
+
+def gaussian_to_bargmann(
+    cov: torch.Tensor, mean: torch.Tensor, den_mat: bool = True
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    r"""Convert Gaussian moments to a Bargmann ket or density kernel.
+
+    Implements the Gaussian moment conversion with the unit and variable conventions below.
+
+    With :math:`s=2\kappa^2/\hbar`, :math:`V=\mathrm{cov}` and :math:`d=\mathrm{mean}`, define
+
+    .. math::
+
+        W = \frac{1}{\sqrt{2}}\begin{pmatrix} I & iI \\ I & -iI \end{pmatrix},
+        \qquad J = \begin{pmatrix} 0 & I \\ I & 0 \end{pmatrix}.
+
+    .. math::
+
+        \begin{aligned}
+            \Gamma &= sV + I/2, \\[4pt]
+            Q &= W\Gamma W^\dagger, \\[4pt]
+            \beta &= \sqrt{s}\,Wd.
+        \end{aligned}
+
+    The Bargmann coefficients are
+
+    .. math::
+
+        \begin{aligned}
+            A &= (I-Q^{-1})J, \\[4pt]
+            b &= Q^{-1}\beta, \\[4pt]
+            c &= \frac{\exp\!\left(-\beta^\dagger Q^{-1}\beta/2\right)}{\sqrt{\det\Gamma}}.
+        \end{aligned}
+
+    Here :math:`Q` is the Husimi covariance matrix, not the scalar Husimi Q function.
+    For formal variables :math:`\xi=(z,w)`, the kernel is
+
+    .. math::
+
+        K_\rho(z,w) = c\,\exp\!\left(\frac12 \xi^T A\xi + b^T\xi\right)
+        = \sum_{n,m}\rho_{n,m}\frac{z^n w^m}{\sqrt{n!m!}}.
+
+    On the coherent-state diagonal, :math:`z=\alpha^*` and :math:`w=\alpha`.
+    Eq.(45) of the paper orders variables as :math:`(w,z)`. Here they are :math:`(z,w)`.
+    Thus :math:`A=J A_{\mathrm{paper}}J` and :math:`b=J b_{\mathrm{paper}}`.
+    Use :math:`\hbar_{\mathrm{paper}}=\hbar/(2\kappa^2)` with the same moments.
+    This explains the right-hand :math:`J` in :math:`A` and its absence in :math:`b`.
+    The kernel form is Eq.(51) of the paper.
+
+    See https://arxiv.org/pdf/2504.10455v3 Sections A.1, A.2 and A.4.1,
+    Eqs.(45), (51) and (68)-(71).
+
+    Args:
+        cov: Real covariance tensor of shape ``(batch, 2M, 2M)`` in ``xxpp`` order.
+        mean: Real mean tensor of shape ``(batch, 2M, 1)`` in the same units.
+        den_mat: Whether to use density matrix representation. A ket requires pure inputs and fixes
+            the vacuum amplitude to be positive. Default: ``True``
+
+    Returns:
+        Complex symmetric :math:`A` and complex :math:`b` with shapes ``(batch, 2M, 2M)``
+        and ``(batch, 2M)``, and real vacuum probabilities :math:`c` of shape ``(batch,)``.
+        The first :math:`M` variables label ket indices and the last :math:`M` label bra indices.
+        For a ket, only the first :math:`M` variables are retained and :math:`c` is the vacuum amplitude.
+    """
+    if cov.ndim != 3 or cov.shape[-1] != cov.shape[-2] or cov.shape[-1] % 2 or cov.shape[-1] == 0:
+        raise ValueError('cov must have shape (batch, 2M, 2M), with M > 0')
+    if mean.ndim != 3 or mean.shape[-2:] != (cov.shape[-1], 1):
+        raise ValueError('mean must have shape (batch, 2M, 1), matching cov')
+    if cov.dtype not in (torch.float32, torch.float64) or mean.dtype != cov.dtype or mean.device != cov.device:
+        raise ValueError('cov and mean must share a device and float32 or float64 dtype')
+    if not bool(torch.isfinite(cov).all() & torch.isfinite(mean).all()):
+        raise ValueError('Gaussian moments must be finite')
+    try:
+        batch = torch.broadcast_shapes(cov.shape[:1], mean.shape[:1])[0]
+    except RuntimeError as exc:
+        raise ValueError('cov and mean batch dimensions must be broadcastable') from exc
+    cov = cov.expand(batch, -1, -1)
+    mean = mean.expand(batch, -1, -1)
+    identity = torch.eye(cov.shape[-1], dtype=cov.dtype, device=cov.device)
+    # Q = W Gamma W^dagger with unitary W. Solve the real Gamma system:
+    # this avoids a complex LU factorization (unsupported by PyTorch MPS).
+    scale = 2 * dqp.kappa**2 / dqp.hbar
+    gamma = scale * cov + identity / 2
+    inverse = quadrature_to_ladder(torch.linalg.solve(gamma, identity.expand_as(gamma))) / scale
+    beta = quadrature_to_ladder(mean)
+    solved_mean = (inverse @ beta).squeeze(-1)
+    nmode = cov.shape[-1] // 2
+    exchange = identity.roll(nmode, dims=0).to(inverse.dtype)
+    mat_a = (identity - inverse) @ exchange
+    # A is complex symmetric (transpose, not conjugate transpose).
+    mat_a = (mat_a + mat_a.mT) / 2
+    log_c = -(torch.linalg.slogdet(gamma)[1] + (beta.squeeze(-1).conj() * solved_mean).sum(-1).real) / 2
+    coeff_c = log_c.exp()
+    if not den_mat:
+        tolerance = 100 * torch.finfo(cov.dtype).eps
+        if not bool((mat_a[:, :nmode, nmode:].detach().abs() <= tolerance).all()):
+            raise ValueError('A ket requires a pure Gaussian input; set den_mat=True for mixed inputs')
+        # The positive vacuum amplitude fixes the ket's otherwise undetermined global phase.
+        mat_a, solved_mean, coeff_c = mat_a[:, :nmode, :nmode], solved_mean[:, :nmode], coeff_c.sqrt()
+    return mat_a, solved_mean, coeff_c
+
+
+def _gaussian_bargmann(mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor) -> BargmannPolyExp:
+    """Add batch and superposition axes to an unbatched Gaussian triple."""
+    nvar = mat_a.shape[-1]
+    dtype = torch.promote_types(torch.promote_types(mat_a.dtype, vec_b.dtype), coeff_c.dtype)
+    return BargmannPolyExp._from_tensors(
+        mat_a.to(dtype).reshape(1, 1, nvar, nvar), vec_b.to(dtype).reshape(1, 1, nvar), coeff_c.to(dtype).reshape(1, 1)
+    )
+
+
+def gaussian_channel_to_bargmann(
+    matrix_x: torch.Tensor, matrix_y: torch.Tensor, displacement: torch.Tensor | None = None
+) -> BargmannPolyExp:
+    r"""Construct the Bargmann kernel of a local affine Gaussian channel.
+
+    In ``xxpp`` order the covariance and mean transform as
+    :math:`V' = XVX^T + Y` and :math:`\mu' = X\mu + d`. For :math:`N` modes let
+    :math:`s=2\kappa^2/\hbar`. The ladder basis change :math:`W` and exchange matrix
+    :math:`J` are defined in :func:`gaussian_to_bargmann`. For a vacuum input define
+
+    .. math::
+
+        \begin{aligned}
+            \Gamma &= s V'_{\mathrm{vac}} + I/2 = (I+XX^T)/2 + sY, & Q &= W\Gamma W^\dagger, \\
+            M &= WXW^\dagger, & \beta &= \sqrt{s}\,Wd.
+        \end{aligned}
+
+    Write :math:`u=(z,w)` for the ket and bra output variables and :math:`v=(\alpha,\alpha^*)`
+    for the input variables. A coherent input shifts the output mean from :math:`\beta` to
+    :math:`\beta+Mv` in the ladder basis. Multiplying its output kernel by
+    :math:`e^{\|\alpha\|^2}` removes the coherent-state normalization. The channel kernel is
+    :math:`K(u,v)=c\exp(\xi^T A\xi/2+b^T\xi)`, where :math:`\xi=(u,v)` and
+
+    .. math::
+
+        \begin{aligned}
+            C &= Q^{-1}M, & h &= Q^{-1}\beta, \\
+            A &= \begin{pmatrix}
+                (I-Q^{-1})J & C \\ C^T & J-M^T JC
+            \end{pmatrix}, &
+            b &= \begin{pmatrix} h \\ -M^T Jh \end{pmatrix}, \\
+            c &= \frac{\exp(-\beta^\dagger h/2)}{\sqrt{\det\Gamma}}.
+        \end{aligned}
+
+    Here :math:`T` denotes transpose and :math:`\dagger` conjugate transpose.
+    The scalar :math:`c` is the probability of vacuum output given vacuum input.
+    See https://arxiv.org/pdf/2504.10455v3 Eqs.(87)-(89), with the variables reordered
+    as above and :math:`\hbar_{\mathrm{paper}}=\hbar/(2\kappa^2)`.
+
+    Args:
+        matrix_x: The real matrix :math:`X` of shape :math:`(2N,2N)`.
+        matrix_y: The real noise covariance :math:`Y`, with the same shape, dtype and device as ``matrix_x``.
+        displacement: The real displacement :math:`d` of shape :math:`(2N,1)`. Default: ``None`` (zero)
+
+    Returns:
+        A :class:`BargmannPolyExp` with :math:`4N` free variables, ordered as ket output, bra output,
+        ket input and bra input. For occupation multi-indices :math:`n,m,k,l`, its derivatives give
+
+        .. math::
+
+            \langle n|\mathcal E(|k\rangle\langle l|)|m\rangle
+            = \frac{\partial_z^n\partial_w^m\partial_\alpha^k\partial_{\alpha^*}^l K(0)}
+                   {\sqrt{n!\,m!\,k!\,l!}}.
+    """
+    if matrix_x.ndim != 2 or matrix_x.shape[0] != matrix_x.shape[1] or matrix_x.shape[0] % 2:
+        raise ValueError('matrix_x must have shape (2M, 2M)')
+    if matrix_y.shape != matrix_x.shape:
+        raise ValueError('matrix_y must match matrix_x')
+    if displacement is None:
+        displacement = matrix_x.new_zeros(matrix_x.shape[0], 1)
+    if displacement.shape != (matrix_x.shape[0], 1):
+        raise ValueError('displacement must have shape (2M, 1)')
+    identity = torch.eye(matrix_x.shape[0], dtype=matrix_x.dtype, device=matrix_x.device)
+    gamma = (identity + matrix_x @ matrix_x.mT) / 2 + (2 * dqp.kappa**2 / dqp.hbar) * matrix_y
+    inverse = quadrature_to_ladder(torch.linalg.solve(gamma, identity), symplectic=True)
+    transform = quadrature_to_ladder(matrix_x, symplectic=True)
+    beta = quadrature_to_ladder(displacement)
+    exchange = identity.roll(matrix_x.shape[0] // 2, dims=0).to(inverse.dtype)
+    cross = inverse @ transform
+    output = (identity - inverse) @ exchange
+    input_ = exchange - transform.mT @ exchange @ cross
+    mat_a = torch.cat([torch.cat([output, cross], -1), torch.cat([cross.mT, input_], -1)], -2)
+    mat_a = (mat_a + mat_a.mT) / 2
+    solved = inverse @ beta
+    vec_b = torch.cat([solved, -transform.mT @ exchange @ solved], -2).squeeze(-1)
+    log_c = -(torch.linalg.slogdet(gamma)[1] + (beta.conj() * solved).sum().real) / 2
+    return _gaussian_bargmann(mat_a, vec_b, log_c.exp().to(mat_a.dtype))
+
+
+def passive_bargmann(unitary: torch.Tensor) -> BargmannPolyExp:
+    r"""Get the Bargmann representation of a passive linear-optical gate.
+
+    With the mode unitary :math:`u` defined by :math:`Ua^\dagger U^\dagger = u^T a^\dagger`,
+    the kernel is
+
+    .. math::
+
+        K(z,w) = \exp\!\left(z^T u\,w\right).
+
+    Args:
+        unitary: The local unitary matrix acting on creation operators.
+    """
+    if unitary.ndim != 2 or unitary.shape[0] != unitary.shape[1]:
+        raise ValueError('A passive mode transformation must be a square matrix')
+    unitary = unitary + 0j
+    nmode = unitary.shape[-1]
+    zero = unitary.new_zeros(nmode, nmode)
+    mat_a = torch.cat([torch.cat([zero, unitary], -1), torch.cat([unitary.mT, zero], -1)], -2)
+    return _gaussian_bargmann(mat_a, unitary.new_zeros(2 * nmode), unitary.new_ones(()))
+
+
+# Evolution and conditional projection
+
+
+def _apply_bargmann(state: BargmannPolyExp, kernel: BargmannPolyExp, positions: list[int]) -> BargmannPolyExp:
+    """Contract kernel inputs with the free variables at ``positions`` and put the outputs there.
+
+    ``kernel`` has ``len(positions)`` output variables followed by as many input variables.
+    """
+    k = len(positions)
+    if kernel.nfree != 2 * k:
+        raise ValueError('The kernel must have one output and one input variable per position')
+    dtype = torch.promote_types(state.dtype, kernel.dtype)
+    state, kernel = state.to(dtype=dtype), kernel.to(dtype=dtype, device=state.device)
+    joint = kernel.tensor_product(state)
+    out = joint.contract([(k + j, 2 * k + p) for j, p in enumerate(positions)])
+    current = list(positions) + [q for q in range(state.nfree) if q not in positions]
+    return out.reorder([current.index(q) for q in range(state.nfree)])
+
+
+def _project_pnr(
+    polyexp: BargmannPolyExp, nmode: int, den_mat: bool, positions: tuple[int, ...], photons: tuple[int, ...]
+) -> BargmannPolyExp:
+    """Project validated modes onto Fock outcomes by converting free variables to auxiliary variables.
+
+    Existing auxiliary axes precede the new measured axes. For a density operator, the projection
+    acts on both ket and bra variables. Retained variables keep their original order.
+    No Fock expansion or normalization of retained modes is performed.
+    """
+    measured = list(positions)
+    if den_mat:
+        measured += [p + nmode for p in positions]
+        photons = photons * 2
+    remaining = [p for p in range(polyexp.nfree) if p not in measured]
+    source = polyexp
+    perm = remaining + list(range(source.nfree, source.nvar)) + measured
+    idx = torch.tensor(perm, device=source.device)
+    bounds = tuple(h + 1 for h in photons)
+    _check_work(source.aux_shape + bounds, source.batch_size * source.nlin, source.coeff_c.element_size())
+    selector = source.coeff_c.new_zeros(bounds)
+    selector[photons] = 1
+    coeff_c = source.coeff_c.reshape(*source.coeff_c.shape, *([1] * len(photons))) * selector
+    polyexp = BargmannPolyExp._from_tensors(source.mat_a[..., idx, :][..., idx], source.vec_b[..., idx], coeff_c)
+    return polyexp
+
+
+def _project_spatial_pnr(
+    polyexp: BargmannPolyExp, groups: list[list[int]], photons: tuple[int, ...]
+) -> BargmannPolyExp:
+    """Sum density kernels incoherently over occupations with the requested spatial totals."""
+    remaining = list(range(polyexp.nfree // 2))
+    for group, count in zip(groups, photons, strict=True):
+        nmode = len(remaining)
+        positions = tuple(remaining.index(w) for w in group)
+        kept = [i for i in range(nmode) if i not in positions]
+        remaining = [remaining[i] for i in kept]
+        if count == 0 or len(group) == 1:
+            polyexp = _project_pnr(polyexp, nmode, True, positions, (count,) + (0,) * (len(group) - 1))
+            continue
+        # Sort occupations so all partitions share compact derivative bounds on ket and bra.
+        rank = min(count, len(group))
+        bounds = tuple(count // (i + 1) + 1 for i in range(rank)) * 2
+        nterms = math.comb(count + len(group) - 1, count)
+        existing = kept + [nmode + i for i in kept] + list(range(polyexp.nfree, polyexp.nvar))
+        size = len(existing) + len(bounds)
+        elements = size**2 + size + math.prod(polyexp.aux_shape + bounds)
+        if nterms * polyexp.batch_size * polyexp.nlin * elements * polyexp.mat_a.element_size() > _max_work_bytes:
+            raise MemoryError('Spatial PNR conditioning exceeds the Bargmann working-set limit')
+        matrices, vectors, coefficients = [], [], []
+        for pattern in fock_combinations(len(group), count):
+            order = sorted(range(len(group)), key=pattern.__getitem__, reverse=True)[:rank]
+            measured = [positions[k] for k in order]
+            indices = existing + measured + [nmode + i for i in measured]
+            selector = polyexp.coeff_c.new_zeros(bounds)
+            selector[tuple(pattern[k] for k in order) * 2] = 1
+            matrices.append(polyexp.mat_a[..., indices, :][..., indices])
+            vectors.append(polyexp.vec_b[..., indices])
+            coefficients.append(polyexp.coeff_c.reshape(*polyexp.coeff_c.shape, *([1] * len(bounds))) * selector)
+        polyexp = BargmannPolyExp._from_tensors(
+            torch.cat(matrices, dim=1), torch.cat(vectors, dim=1), torch.cat(coefficients, dim=1)
+        )
+    return polyexp
+
+
+def _project_threshold(
+    polyexp: BargmannPolyExp, nmode: int, groups: list[list[int]], clicks: tuple[int, ...]
+) -> BargmannPolyExp:
+    r"""Condition a density kernel on ideal threshold outcomes and discard measured modes.
+
+    A no-click event projects onto vacuum. A click applies the difference between
+    a partial trace and a vacuum projection, since :math:`\Pi_1=I-|0\rangle\langle0|`.
+    The result is an unnormalized density kernel with at most :math:`2^h`
+    times as many terms for :math:`h` clicked modes. Auxiliary derivatives are retained throughout.
+
+    See https://arxiv.org/pdf/2202.04600v2 Eqs.(1)-(4) for the threshold POVM.
+    Here the same expansion retains the conditional density operator instead
+    of tracing every mode to obtain only its probability.
+    """
+    vacuum = tuple(wire for group, click in zip(groups, clicks, strict=True) if click == 0 for wire in group)
+    polyexp = _project_pnr(polyexp, nmode, True, vacuum, (0,) * len(vacuum))
+    remaining = [wire for wire in range(nmode) if wire not in vacuum]
+    for group, click in zip(groups, clicks, strict=True):
+        if not click:
+            continue
+        positions = tuple(remaining.index(wire) for wire in group)
+        nmode = len(remaining)
+        traced = polyexp.contract([(pos, pos + nmode) for pos in positions])
+        projected = _project_pnr(polyexp, nmode, True, positions, (0,) * len(group))
+        size = traced.mat_a.numel() + traced.vec_b.numel() + traced.coeff_c.numel()
+        if 2 * size * traced.mat_a.element_size() > _max_work_bytes:
+            raise ValueError('Threshold conditioning exceeds the Bargmann working-set limit')
+        polyexp = BargmannPolyExp._from_tensors(
+            torch.cat([traced.mat_a, projected.mat_a], dim=1),
+            torch.cat([traced.vec_b, projected.vec_b], dim=1),
+            torch.cat([traced.coeff_c, -projected.coeff_c], dim=1),
+        )
+        remaining = [wire for wire in remaining if wire not in group]
+    return polyexp
+
+
+# Moment readout
+
+
+def _moment_generating(polyexp: BargmannPolyExp, positions: list[int]) -> BargmannPolyExp:
+    r"""Get the normally ordered moment generating function of a density kernel.
+
+    Sources are ordered as creation variables ``s`` followed by annihilation
+    variables ``t`` for the selected modes. The generating function is
+
+    .. math::
+
+        \begin{aligned}
+            G(s,t) &= \operatorname{Tr}\!\left[\rho e^{s^T a^\dagger}e^{t^T a}\right] \\
+                   &= \operatorname{Tr}\!\left[e^{t^T a}\rho e^{s^T a^\dagger}\right] \\
+                   &= \int d\mu(\alpha)\,K_\rho(\alpha^*+t,\alpha+s).
+        \end{aligned}
+
+    The last equality follows here because left annihilation differentiates
+    ket variables and right creation differentiates bra variables. Exponentiating
+    these derivatives translates the kernel, including its auxiliary-variable
+    couplings. No Fock cutoff is introduced.
+    """
+    nmode, nwire = polyexp.nfree // 2, len(positions)
+    nsource = 2 * nwire
+    mat_a = functional.pad(polyexp.mat_a, (nsource, 0, nsource, 0))
+    selected = [p + nmode for p in positions] + positions
+    mat_a[..., :nsource, :nsource] = polyexp.mat_a[..., selected, :][..., selected]
+    mat_a[..., :nsource, nsource:] = polyexp.mat_a[..., selected, :]
+    mat_a[..., nsource:, :nsource] = polyexp.mat_a[..., selected]
+    vec_b = torch.cat([polyexp.vec_b[..., selected], polyexp.vec_b], dim=-1)
+    joint = BargmannPolyExp._from_tensors(mat_a, vec_b, polyexp.coeff_c)
+    return joint.contract([(nsource + p, nsource + p + nmode) for p in range(nmode)])
+
+
+def _bargmann_derivative(polyexp: BargmannPolyExp, positions: tuple[int, ...]) -> torch.Tensor:
+    """Evaluate a selected derivative at zero, retaining all auxiliary derivatives."""
+    selected = sorted(set(positions))
+    orders = tuple(positions.count(p) for p in selected)
+    indices = selected + list(range(polyexp.nfree, polyexp.nvar))
+    mat_a, vec_b = polyexp.mat_a[..., indices, :][..., indices], polyexp.vec_b[..., indices]
+    factorial = math.prod(math.factorial(order) for order in orders)
+    if factorial > torch.finfo(mat_a.real.dtype).max:
+        # Absorb sqrt(k!) into each source's k derivatives before evaluating the Hermite coefficients.
+        scales = [math.exp(math.lgamma(k + 1) / (2 * k)) for k in orders] + [1.0] * polyexp.naux
+        scale = mat_a.real.new_tensor(scales)
+        mat_a, vec_b = scale[:, None] * mat_a * scale, vec_b * scale
+        factorial = 1
+    reduced = BargmannPolyExp._from_tensors(mat_a, vec_b, polyexp.coeff_c)
+    values = reduced.to_fock(tuple(order + 1 for order in orders))
+    return values[(slice(None), *orders)] * math.sqrt(factorial)
+
+
+def _annihilation_means(generating: BargmannPolyExp, wires: list[int] | None = None) -> torch.Tensor:
+    r"""Read the unnormalized first moments :math:`\mathrm{Tr}(\rho a_i)` from the annihilation sources."""
+    nwire = generating.nfree // 2
+    if not generating.naux:
+        # Each Gaussian term contributes its coefficient times its linear annihilation source.
+        linear = generating.vec_b[..., nwire:]
+        if wires is not None:
+            linear = linear[..., wires]
+        return (generating.coeff_c.unsqueeze(-1) * linear).sum(1)
+    selected = range(nwire) if wires is None else wires
+    return torch.stack([_bargmann_derivative(generating, (nwire + i,)) for i in selected], dim=-1)
+
+
+def _homodyne_moments(
+    generating: BargmannPolyExp,
+    angles: torch.Tensor,
+    powers: list[tuple[int, ...]],
+    weight: torch.Tensor,
+    *,
+    centered: bool,
+) -> torch.Tensor:
+    r"""Differentiate the quadrature generating function of a possibly non-Gaussian state.
+
+    For distinct modes let :math:`q_i=d_i a_i^\dagger+d_i^*a_i`, with
+    :math:`d_i=e^{i\phi_i}\sqrt{\hbar}/(2\kappa)`. Normal ordering gives
+
+    .. math::
+
+        \operatorname{Tr}(\rho e^{u^T q}) =
+        e^{\sum_i |d_i|^2 u_i^2/2} G(d u, d^* u),
+
+    where the arguments of the normal generating function G are elementwise products.
+    Auxiliary variables and their derivative coefficients retain their original order.
+    Centering multiplies this function by :math:`e^{-u^T\langle q\rangle}` using the mean of the whole state.
+    """
+    nwire = angles.numel()
+    scale = dqp.hbar**0.5 / (2 * dqp.kappa)
+    phase = scale * torch.exp(1j * angles)
+    sources = torch.cat([phase.diag(), phase.conj().diag()])
+    if generating.naux:
+        aux = torch.eye(generating.naux, device=phase.device, dtype=phase.dtype)
+        sources = torch.block_diag(sources, aux)
+    mat_a = sources.mT @ generating.mat_a @ sources
+    mat_a.diagonal(dim1=-2, dim2=-1)[..., :nwire] += scale**2
+    vec_b = generating.vec_b @ sources
+    if centered:
+        first = 2 * (_annihilation_means(generating) * phase.conj()).real
+        denominator = torch.where(weight == 0, torch.ones_like(weight), weight)
+        mean = first / denominator[:, None]
+        vec_b = vec_b - functional.pad(mean[:, None, :], (0, generating.naux))
+    if not generating.naux:
+        moments = _wick_moments(mat_a, vec_b, powers) * generating.coeff_c.unsqueeze(-1)
+        return moments.sum(1).real
+    projected = BargmannPolyExp._from_tensors(mat_a, vec_b, generating.coeff_c)
+    indices = [tuple(i for i, n in enumerate(row) for _ in range(n)) for row in powers]
+    return torch.stack([_bargmann_derivative(projected, term) for term in indices], dim=-1).real
+
+
+# Conditional Fock readout for Gaussian states
+
+
+def conditional_fock(
+    cov: torch.Tensor,
+    mean: torch.Tensor,
+    wires: tuple[int, ...],
+    herald: tuple[int, ...],
+    cutoff: int,
+    den_mat: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    r"""Return an unnormalized PNR conditional tensor and its marginal event probability.
+
+    PNR projection follows Eqs.(22), (25) and (28). For density matrices,
+    apply it on both sides as in Eq.(8).
+
+    With measured modes :math:`H`, retained modes :math:`R` and photon pattern :math:`h`, projection gives
+
+    .. math::
+
+        \begin{aligned}
+            \widetilde\psi_n &= \psi_{(h,n)}, \\[4pt]
+            \widetilde\rho_{n,m} &= \rho_{(h,n),(h,m)}, \\[4pt]
+            p_h &= \langle h|\operatorname{Tr}_R(\rho)|h\rangle.
+        \end{aligned}
+
+    The tuples above illustrate an H,R reordering. Returned axes retain their
+    original mode order. Gaussian marginal moments are obtained by selecting
+    the measured ``xxpp`` rows/columns, then converting that marginal afresh.
+    Selecting a subblock of the full Bargmann A would instead project the other
+    modes onto vacuum, and would not compute a partial trace.
+
+    See https://arxiv.org/pdf/2504.10455v3 Sections 2.1 and 3.1, Eqs.(8), (22), (25) and (28).
+    See https://the-walrus.readthedocs.io/en/latest/gbs.html for Gaussian marginals.
+
+    Args:
+        cov: Batched xxpp covariances, shape ``(batch, 2M, 2M)``.
+        mean: Batched xxpp means, shape ``(batch, 2M, 1)``.
+        wires: Validated, unique measured mode indices, in herald order.
+        herald: Nonnegative integer photon numbers, one for each measured mode.
+        cutoff: The Fock space truncation for readout.
+        den_mat: Whether to use density matrix representation. A ket requires every Gaussian input
+            in the batch to be pure. Default: ``False``
+
+    Returns:
+        Conditional Fock tensor (batch first, ket axes before bra axes), event
+        probabilities of shape ``(batch,)``.
+        Probabilities are computed from measured marginal moments and do not
+        depend on the output cutoff. No normalization is applied.
+    """
+    mat_a, vec_b, coeff_c = gaussian_to_bargmann(cov, mean, den_mat=den_mat)
+    nmode = cov.shape[-1] // 2
+    selected = dict(zip(wires, herald, strict=True))
+    bounds = tuple(selected[i] + 1 if i in selected else cutoff for i in range(nmode))
+    indices = tuple(selected.get(i, slice(None)) for i in range(nmode))
+    if not den_mat:
+        values = _fock_coefficients(mat_a, vec_b, coeff_c, bounds)
+        state = values[(slice(None), *indices)]
+    elif nmode - len(wires) == 1:
+        state = _single_mode_density(mat_a, vec_b, coeff_c, wires, herald, cutoff)
+    else:
+        values = _fock_coefficients(mat_a, vec_b, coeff_c, bounds * 2)
+        state = values[(slice(None), *indices, *indices)]
+    if not wires:
+        probability = torch.ones_like(coeff_c)
+    else:
+        # p_h = (rho_H)_{h,h} sums over all retained occupations, independent of output cutoff.
+        marginal = list(wires) + [i + nmode for i in wires]
+        mat_a_marginal, vec_b_marginal, coeff_c_marginal = gaussian_to_bargmann(
+            cov[:, marginal][:, :, marginal], mean[:, marginal]
+        )
+        coefficients = _fock_coefficients(
+            mat_a_marginal, vec_b_marginal, coeff_c_marginal, tuple(h + 1 for h in herald) * 2
+        )
+        probability = coefficients[(slice(None), *herald, *herald)].real
+    return state, probability
+
+
+def _single_mode_density(
+    mat_a: torch.Tensor,
+    vec_b: torch.Tensor,
+    coeff_c: torch.Tensor,
+    wires: tuple[int, ...],
+    herald: tuple[int, ...],
+    cutoff: int,
+) -> torch.Tensor:
+    r"""Extract one remaining mode via a finite polynomial times a two-variable Gaussian.
+
+    Let :math:`x=(z,w)` be the retained ket/bra variables and :math:`y` the measured ones.
+    With :math:`K=A_{HH}`, :math:`L=A_{HR}` and :math:`G(x)=c e^{x^T A_{RR}x/2+b_R^Tx}`,
+
+    .. math::
+
+        \begin{aligned}
+            K_\rho(x,y) &= G(x)\,\exp\!\left(\frac12 y^T K y + (b_H+Lx)^T y\right) \\[6pt]
+                &= G(x)\sum_q P_q(x)\frac{y^q}{\sqrt{q!}}.
+        \end{aligned}
+
+    The recurrence above, now with polynomial-valued linear terms, yields
+
+    .. math::
+
+        P_{q+e_i}(x) = \frac{[b_{H,i}+(Lx)_i]P_q(x)
+            + \sum_j K_{ij}\sqrt{q_j}\,P_{q-e_j}(x)}{\sqrt{q_i+1}},
+        \qquad P_0 = 1.
+
+    PNR projection selects :math:`q=(h,h)`, so the conditional kernel is :math:`G(x)P_{(h,h)}(x)`.
+    The polynomial has total degree at most :math:`D=2\sum_j h_j`.
+    Derived by replacing the linear term in Eq.(57) of the paper, with a polynomial.
+    Projection follows Eq.(25) on each density-kernel side. The polynomial
+    recurrence and factorial convolution are local derivations, not numbered
+    equations quoted from the paper.
+
+    See https://arxiv.org/pdf/2504.10455v3 Sections 3.1 and A.3.1, Eqs.(25) and (57).
+    """
+    nmode = mat_a.shape[-1] // 2
+    keep = next(i for i in range(nmode) if i not in wires)
+    measured = list(wires) + [i + nmode for i in wires]
+    output = [keep, keep + nmode]
+    photons = herald * 2
+    degree = sum(photons)
+    bounds = tuple(h + 1 for h in photons)
+    batch = mat_a.shape[0]
+    _check_work(bounds, batch, mat_a.element_size(), (degree + 1) ** 2)
+    _check_work((cutoff, cutoff), batch, mat_a.element_size())
+    mat_a_measured = mat_a[:, measured][:, :, measured]
+    mat_a_cross = mat_a[:, measured][:, :, output]
+    vec_b_measured = vec_b[:, measured]
+    # poly[..., u, v] stores ordinary monomial coefficients of z^u w^v, with P_0 = 1.
+    poly = mat_a.new_ones(batch, 1, 1, 1)
+    poly = functional.pad(poly, (0, degree, 0, degree))
+    prev_ids = torch.zeros(1, dtype=torch.long, device=mat_a.device)
+    old_ids, old_poly = prev_ids, poly
+    layers = _device_layers(bounds, mat_a) if bounds else ()
+    for ids, mode, previous, lower, weights, inverse_sqrt in layers:
+        before = poly[:, torch.searchsorted(prev_ids, previous)]
+        # Shifts multiply P by z or w in (b_H + L x) P.
+        linear_z = functional.pad(before[:, :, :-1, :], (0, 0, 1, 0))
+        linear_w = functional.pad(before[:, :, :, :-1], (1, 0, 0, 0))
+        current = (
+            mat_a_cross[:, mode, 0, None, None] * linear_z
+            + mat_a_cross[:, mode, 1, None, None] * linear_w
+            + vec_b_measured[:, mode, None, None] * before
+        ) * inverse_sqrt[None, :, None, None]
+        for j in range(len(photons)):
+            positions = torch.searchsorted(old_ids, lower[:, j].contiguous()).clamp(max=len(old_ids) - 1)
+            current = current + (mat_a_measured[:, mode, j] * weights[:, j])[..., None, None] * old_poly[:, positions]
+        old_ids, old_poly, prev_ids, poly = prev_ids, poly, ids, current
+    polynomial = poly[:, -1]
+    base = _fock_coefficients(mat_a[:, output][:, :, output], vec_b[:, output], coeff_c, (cutoff, cutoff))
+    # If P = sum p_uv z^u w^v and base_nm are normalized Fock coefficients of G,
+    # result_nm = sum_{u<=n,v<=m} p_uv base_{n-u,m-v} sqrt(n! m! / ((n-u)! (m-v)!)).
+    # lgamma(n + 1) = log(n!) supplies this change-of-basis factor stably.
+    factorial = torch.lgamma(torch.arange(cutoff, dtype=mat_a.real.dtype, device=mat_a.device) + 1)
+    result = mat_a.new_zeros(batch, cutoff, cutoff)
+    for u in range(min(degree + 1, cutoff)):
+        for v in range(min(degree - u + 1, cutoff)):
+            # Do not skip terms based on a currently zero trainable displacement.
+            factors = torch.exp(
+                (factorial[u:] - factorial[: cutoff - u])[:, None] / 2
+                + (factorial[v:] - factorial[: cutoff - v])[None, :] / 2
+            )
+            term = polynomial[:, u, v, None, None] * base[:, : cutoff - u, : cutoff - v] * factors
+            result = result + functional.pad(term, (v, 0, u, 0))
+    return result
+
+
+# Gaussian integration
+
+
+def gaussian_contract(
+    mat_a: torch.Tensor, vec_b: torch.Tensor, pairs: list[tuple[int, int]]
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[int]]:
+    r"""Integrate pairs of variables of a batched Gaussian kernel.
+
+    Split the variables into the kept set :math:`o` and the integrated set
+    :math:`i=(u_1,\dots,u_p,v_1,\dots,v_p)`. For the kernel
+    :math:`\exp(x^T A x / 2 + b^T x)`, define
+
+    .. math::
+
+        \Omega = \begin{pmatrix} 0 & I_p \\ I_p & 0 \end{pmatrix},
+        \qquad M = \Omega - A_{ii}.
+
+    The integrated kernel has coefficients
+
+    .. math::
+
+        \begin{aligned}
+            A' &= A_{oo} + A_{oi} M^{-1} A_{io}, \\[4pt]
+            b' &= b_o + A_{oi} M^{-1} b_i, \\[4pt]
+            f &= \frac{\exp\!\left(b_i^T M^{-1} b_i / 2\right)}
+                {\sqrt{\det(I - \Omega A_{ii})}}.
+        \end{aligned}
+
+    The scalar ``f`` multiplies the coefficient tensor of the kernel. Integrate pairs
+    one at a time so each square root follows the analytic branch. Taking the principal
+    square root of the combined complex determinant can introduce a sign error.
+    Auxiliary variables are kept, so delayed derivatives commute with the integral.
+
+    Args:
+        mat_a: Complex symmetric tensor of shape ``(K, N, N)``.
+        vec_b: Complex tensor of shape ``(K, N)``.
+        pairs: Pairs of distinct variable indices to integrate.
+
+    Returns:
+        ``(mat_a, vec_b, factor, keep)`` where ``mat_a`` has shape ``(K, n, n)``, ``vec_b`` has shape
+        ``(K, n)``, ``factor`` has shape ``(K,)`` and ``keep`` lists the original indices of the
+        kept variables, in their original order.
+    """
+    nvar = mat_a.shape[-1]
+    first = [int(i) for i, _ in pairs]
+    second = [int(j) for _, j in pairs]
+    integrated = first + second
+    if len(set(integrated)) != len(integrated) or any(i < 0 or i >= nvar for i in integrated):
+        raise ValueError('Integrated variable pairs must use distinct valid indices')
+    remaining = list(range(nvar))
+    factor = mat_a.new_ones(mat_a.shape[0])
+    omega = mat_a.new_tensor([[0, 1], [1, 0]])
+    eye = torch.eye(2, dtype=mat_a.dtype, device=mat_a.device)
+    for first, second in pairs:
+        pair_idx = [remaining.index(first), remaining.index(second)]
+        keep_positions = [k for k in range(len(remaining)) if k not in pair_idx]
+        idx = torch.tensor(pair_idx, dtype=torch.long, device=mat_a.device)
+        keep_idx = torch.tensor(keep_positions, dtype=torch.long, device=mat_a.device)
+        mat_a_ii = mat_a[:, idx][:, :, idx]
+        mat_a_oi = mat_a[:, keep_idx][:, :, idx]
+        mat_a_oo = mat_a[:, keep_idx][:, :, keep_idx]
+        vec_b_i = vec_b[:, idx]
+        vec_b_o = vec_b[:, keep_idx]
+        rhs = torch.cat([mat_a_oi.mT, vec_b_i.unsqueeze(-1)], dim=-1)
+        try:
+            sol = torch.linalg.solve(omega - mat_a_ii, rhs)
+        except RuntimeError as exc:
+            if 'singular' not in str(exc).lower():
+                raise
+            raise ValueError('Singular Gaussian integral; the kernel is not integrable over these variables') from exc
+        mat_a = mat_a_oo + mat_a_oi @ sol[..., :-1]
+        mat_a = (mat_a + mat_a.mT) / 2
+        vec_b = vec_b_o + (mat_a_oi @ sol[..., -1:]).squeeze(-1)
+        det = torch.linalg.det(eye - omega @ mat_a_ii)
+        factor = factor * torch.exp((vec_b_i * sol[..., -1]).sum(-1) / 2) / torch.sqrt(det)
+        remaining = [remaining[k] for k in keep_positions]
+    return mat_a, vec_b, factor, remaining
+
+
+# Fock coefficient recurrence
+
+
+def _fock_coefficients(
+    mat_a: torch.Tensor, vec_b: torch.Tensor, coeff_c: torch.Tensor, bounds: tuple[int, ...]
+) -> torch.Tensor:
+    r"""Evaluate normalized Taylor coefficients on a rectangular index set.
+
+    Uses Eqs.(54)-(55) for coefficient normalization and Eq.(57) for recursion.
+
+    For multi-indices :math:`k`, with :math:`k!=\prod_j k_j!`, use
+
+    .. math::
+
+        \begin{aligned}
+            G(\xi) &= c\, e^{\xi^T A \xi / 2 + b^T \xi}
+                = \sum_k g_k \frac{\xi^k}{\sqrt{k!}}, \\[6pt]
+            \partial_i G &= \left(b_i + \sum_j A_{ij} \xi_j\right)G.
+        \end{aligned}
+
+    Matching powers gives Eq.(57) of the paper:
+
+    .. math::
+
+        g_{k+e_i} = \frac{b_i g_k + \sum_j A_{ij}\sqrt{k_j}\,g_{k-e_j}}
+            {\sqrt{k_i+1}},
+        \qquad g_0 = c.
+
+    Negative-index coefficients are zero. In code, the target is :math:`t=k+e_i`:
+    ``inverse_sqrt`` is :math:`1/\sqrt{t_i}` and ``weights`` contains
+    :math:`\sqrt{(t_j-\delta_{ij})/t_i}`. Thus ``terms`` implements the two summands.
+    For a pure-state kernel :math:`g_n=\psi_n`. For a density kernel :math:`g_{(n,m)}=\rho_{n,m}`.
+    These are Fock coefficients, not ordinary Taylor coefficients :math:`g_k/\sqrt{k!}`.
+    No further factorial division or state normalization is needed here.
+
+    See https://arxiv.org/pdf/2504.10455v3 Section A.3.1, Eqs.(54)-(55) and (57).
+    """
+    batch = mat_a.shape[0]
+    if not bounds:
+        return coeff_c.to(mat_a.dtype)
+    _check_work(bounds, batch, mat_a.element_size())
+    values = torch.cat((coeff_c.to(mat_a.dtype)[:, None], mat_a.new_zeros(batch, math.prod(bounds) - 1)), dim=-1)
+    for ids, mode, previous, lower, weights, inverse_sqrt in _device_layers(bounds, mat_a):
+        terms = (mat_a[:, mode, :] * weights * values[:, lower]).sum(-1)
+        terms = terms + vec_b[:, mode] * inverse_sqrt * values[:, previous]
+        values = values.index_copy(1, ids, terms)
+    return values.reshape(batch, *bounds)
+
+
+def _check_work(bounds: tuple[int, ...], batch: int, element_size: int, polynomial_size: int = 1) -> None:
+    size = math.prod(bounds)
+    # Autograd and framework overhead may exceed this working-set estimate.
+    estimate = size * (80 * max(len(bounds), 1) + 4 * batch * element_size * polynomial_size)
+    if estimate > _max_work_bytes:
+        raise MemoryError('Bargmann recurrence exceeds the working-set limit; reduce cutoff or herald photon numbers')
+
+
+@lru_cache(maxsize=4)
+def _recurrence_plan(bounds: tuple[int, ...]) -> tuple[tuple[torch.Tensor, ...], ...]:
+    """Cache only discrete CPU indices and constant weights, never an autograd graph.
+
+    See https://arxiv.org/pdf/2504.10455v3 Section A.3.1, Eq.(57).
+    """
+    ranges = [torch.arange(bound, device='cpu') for bound in bounds]
+    states = torch.cartesian_prod(*ranges).reshape(-1, len(bounds))
+    strides = torch.tensor([math.prod(bounds[i + 1 :]) for i in range(len(bounds))], device='cpu')
+    totals = states.sum(-1)
+    layers = []
+    for degree in range(1, int(totals.max()) + 1):
+        ids = torch.where(totals == degree)[0]
+        selected = states[ids]
+        mode = (selected > 0).long().argmax(-1)
+        row = torch.arange(len(ids), device='cpu')
+        # Eq.(57) uses one pivot i per target. Eq.(58) averages over all pivots.
+        # Target t = selected, i = mode, k = t - e_i. Dependencies have lower total degree.
+        previous = selected.clone()
+        previous[row, mode] -= 1
+        previous_ids = (previous * strides).sum(-1)
+        valid = previous > 0
+        lower = (previous_ids[:, None] - strides).clamp_min(0)
+        number = selected[row, mode].double()
+        # weights_j = sqrt((t_j - delta_ij) / t_i). Negative-index terms have zero weight.
+        weights = (previous / number[:, None]).sqrt() * valid
+        layers.append((ids, mode, previous_ids, lower, weights, number.rsqrt()))
+    return tuple(layers)
+
+
+def _device_layers(bounds: tuple[int, ...], mat_a: torch.Tensor) -> Iterator[tuple[torch.Tensor, ...]]:
+    """Place the cached recurrence indices and weights on the coefficient device."""
+    for layer in _recurrence_plan(bounds):
+        yield tuple(
+            t.to(device=mat_a.device, dtype=mat_a.real.dtype if t.is_floating_point() else t.dtype) for t in layer
+        )

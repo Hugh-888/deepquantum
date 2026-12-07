@@ -1,0 +1,236 @@
+import warnings
+
+import numpy as np
+import pytest
+import torch
+from scipy.stats import unitary_group
+
+import deepquantum as dq
+from deepquantum.photonic.decompose import _VALID_METHODS, _calc_factor_inverse_np
+
+
+def _mzi_matrix_np(jj: int, ii: int, phi: float, theta: float, n_dim: int, method: str) -> np.ndarray:
+    factor = _calc_factor_inverse_np(method, phi, theta).conjugate()
+    mat = np.eye(n_dim, dtype=np.complex128)
+    c = np.cos(theta / 2)
+    s = np.sin(theta / 2)
+    ep = np.exp(1j * phi)
+    if method[-1] == 'r':
+        mat[jj, jj] = factor * ep * s
+        mat[jj, ii] = factor * c
+        mat[ii, jj] = factor * ep * c
+        mat[ii, ii] = -factor * s
+    else:
+        mat[jj, jj] = factor * ep * s
+        mat[jj, ii] = factor * ep * c
+        mat[ii, jj] = factor * c
+        mat[ii, ii] = -factor * s
+    return mat
+
+
+def _reconstruct_from_info(info: dict, batch_idx: int | None = None) -> np.ndarray:
+    n_dim = info['N']
+    method = info['method']
+    phase = info['phase_angle']
+    if isinstance(phase, torch.Tensor):
+        phase_np = phase.detach().cpu().numpy()
+        if batch_idx is not None:
+            phase_np = phase_np[batch_idx]
+    else:
+        phase_np = np.asarray(phase)
+    diag = np.diag(np.exp(1j * phase_np))
+    prod = np.eye(n_dim, dtype=np.complex128)
+    for jj, ii, phi, theta in info['MZI_list']:
+        if isinstance(phi, torch.Tensor):
+            phi_val = float(phi[batch_idx].item() if batch_idx is not None else phi.item())
+            theta_val = float(theta[batch_idx].item() if batch_idx is not None else theta.item())
+        else:
+            phi_val, theta_val = float(phi), float(theta)
+        gate = _mzi_matrix_np(jj, ii, phi_val, theta_val, n_dim, method)
+        prod = gate @ prod if method[-1] == 'r' else prod @ gate
+    return diag @ prod if method[-1] == 'r' else prod @ diag
+
+
+@pytest.mark.parametrize('method', _VALID_METHODS)
+@pytest.mark.parametrize('nmode', [2, 3, 4, 5])
+def test_all_16_methods_numpy_and_torch_reconstruction(method, nmode):
+    u1 = unitary_group.rvs(nmode, random_state=100 + nmode)
+    u2 = unitary_group.rvs(nmode, random_state=200 + nmode)
+
+    # NumPy input
+    info_np, dic_mzi_np, dic_pos_np = dq.UnitaryDecomposer(u1, method).decomp()
+    np.testing.assert_allclose(_reconstruct_from_info(info_np), u1, atol=1e-11)
+    assert len(dic_mzi_np) > 0
+    if method in ('cssr', 'cssl'):
+        assert isinstance(dic_pos_np, dict)
+        assert len(dic_pos_np) == nmode * nmode
+    else:
+        assert dic_pos_np is None
+
+    # Unbatched 2D torch input
+    u1_t = torch.tensor(u1, dtype=torch.cdouble)
+    info_2d, dic_mzi_2d, dic_pos_2d = dq.UnitaryDecomposer(u1_t, method).decomp()
+    assert info_2d['phase_angle'].shape == (nmode,)
+    np.testing.assert_allclose(_reconstruct_from_info(info_2d), u1, atol=1e-11)
+    assert len(dic_mzi_2d) > 0
+    for items in dic_mzi_2d.values():
+        assert all(item.shape == (2,) for item in items)
+    if method in ('cssr', 'cssl'):
+        assert isinstance(dic_pos_2d, dict)
+        assert all(val.ndim == 0 for val in dic_pos_2d.values())
+    else:
+        assert dic_pos_2d is None
+
+    # Batched 3D torch input (two distinct unitaries)
+    u_b = torch.stack([u1_t, torch.tensor(u2, dtype=torch.cdouble)], dim=0)
+    info_3d, dic_mzi_3d, dic_pos_3d = dq.UnitaryDecomposer(u_b, method).decomp()
+    assert info_3d['phase_angle'].shape == (2, nmode)
+    np.testing.assert_allclose(_reconstruct_from_info(info_3d, batch_idx=0), u1, atol=1e-11)
+    np.testing.assert_allclose(_reconstruct_from_info(info_3d, batch_idx=1), u2, atol=1e-11)
+    for items in dic_mzi_3d.values():
+        assert all(item.shape == (2, 2) for item in items)
+    if method in ('cssr', 'cssl'):
+        assert isinstance(dic_pos_3d, dict)
+        assert all(val.shape == (2,) for val in dic_pos_3d.values())
+    else:
+        assert dic_pos_3d is None
+
+
+@pytest.mark.parametrize('nmode', [1, 2, 3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize(('method', 'phi_first'), [('cssr', True), ('cssl', False)])
+def test_clements_circuit_even_and_odd_modes_unbatched_and_batched(nmode, method, phi_first):
+    u1 = unitary_group.rvs(nmode, random_state=300 + nmode) if nmode > 1 else np.array([[np.exp(0.7j)]])
+    u2 = unitary_group.rvs(nmode, random_state=400 + nmode) if nmode > 1 else np.array([[np.exp(-1.1j)]])
+    cir = dq.Clements(nmode=nmode, init_state=[0] * nmode, cutoff=2, phi_first=phi_first).double()
+
+    # NumPy -> dict2data -> Clements
+    _, _, dic_np = dq.UnitaryDecomposer(u1, method).decomp()
+    data_np = cir.dict2data(dic_np, dtype=torch.double)
+    assert data_np.shape == (nmode * nmode,)
+    u_rec_np = cir(data=data_np)
+    torch.testing.assert_close(u_rec_np, torch.tensor(u1, dtype=torch.cdouble), atol=1e-11, rtol=1e-11)
+
+    # 2D Torch -> dict2data -> Clements
+    u1_t = torch.tensor(u1, dtype=torch.cdouble)
+    _, _, dic_2d = dq.UnitaryDecomposer(u1_t, method).decomp()
+    data_2d = cir.dict2data(dic_2d, dtype=torch.double)
+    assert data_2d.shape == (nmode * nmode,)
+    torch.testing.assert_close(cir(data=data_2d), u1_t, atol=1e-11, rtol=1e-11)
+
+    # 3D Batched Torch -> dict2data (returns (batch, N^2) directly) -> Clements
+    u_b = torch.stack([u1_t, torch.tensor(u2, dtype=torch.cdouble)], dim=0)
+    _, _, dic_3d = dq.UnitaryDecomposer(u_b, method).decomp()
+    data_3d = cir.dict2data(dic_3d, dtype=torch.double)
+    assert data_3d.shape == (2, nmode * nmode)
+    torch.testing.assert_close(cir(data=data_3d), u_b, atol=1e-11, rtol=1e-11)
+
+
+@pytest.mark.parametrize(('method', 'phi_first'), [('cssr', True), ('cssl', False)])
+def test_special_zero_entry_unitaries_no_nan(method, phi_first):
+    nmode = 5
+    u_eye = np.eye(nmode, dtype=np.complex128)
+    u_flip = np.fliplr(u_eye).copy()
+    u_block = np.eye(nmode, dtype=np.complex128)
+    u_block[:2, :2] = unitary_group.rvs(2, random_state=11)
+    u_block[2:4, 2:4] = unitary_group.rvs(2, random_state=12)
+
+    cir = dq.Clements(nmode=nmode, init_state=[0] * nmode, cutoff=2, phi_first=phi_first).double()
+    for u_np in (u_eye, u_flip, u_block):
+        _, _, dic_np = dq.UnitaryDecomposer(u_np, method).decomp()
+        data_np = cir.dict2data(dic_np, dtype=torch.double)
+        assert torch.isfinite(data_np).all()
+        torch.testing.assert_close(cir(data=data_np), torch.tensor(u_np, dtype=torch.cdouble), atol=1e-11, rtol=1e-11)
+    batch = torch.stack([torch.tensor(u, dtype=torch.cdouble) for u in (u_eye, u_flip, u_block)], dim=0)
+    _, _, dic_b = dq.UnitaryDecomposer(batch, method).decomp()
+    data_b = cir.dict2data(dic_b, dtype=torch.double)
+    assert torch.isfinite(data_b).all()
+    torch.testing.assert_close(cir(data=data_b), batch, atol=1e-11, rtol=1e-11)
+
+
+def test_qumode_circuit_clements_and_gbs_with_torch_unitary():
+    u4 = unitary_group.rvs(4, random_state=99)
+    u4_t = torch.tensor(u4, dtype=torch.cdouble)
+
+    cir = dq.QumodeCircuit(4, [1, 0, 0, 0], cutoff=2, basis=True).double()
+    cir.clements(u4_t)
+    torch.testing.assert_close(cir.get_unitary(), u4_t, atol=1e-11, rtol=1e-11)
+
+    gbs = dq.GaussianBosonSampling(nmode=4, squeezing=[0.3] * 4, unitary=u4)
+    state = gbs()
+    assert len(state) == 2
+
+
+@pytest.mark.parametrize(('method', 'phi_first'), [('cssr', True), ('cssl', False)])
+def test_autograd_through_decomposer_and_clements(method, phi_first):
+    theta = torch.tensor([0.35, -0.55], dtype=torch.double, requires_grad=True)
+    c, s = torch.cos(theta), torch.sin(theta)
+    z = torch.zeros_like(c)
+    o = torch.ones_like(c)
+    # Batched 3x3 rotation unitary with exact analytical dU[0,1]/dtheta = -cos(theta)
+    u_b = torch.stack(
+        [
+            torch.stack([c, -s, z], dim=-1),
+            torch.stack([s, c, z], dim=-1),
+            torch.stack([z, z, o], dim=-1),
+        ],
+        dim=-2,
+    ).to(torch.cdouble)
+
+    _, _, dic = dq.UnitaryDecomposer(u_b, method).decomp()
+    cir = dq.Clements(nmode=3, init_state=[0, 0, 0], cutoff=2, phi_first=phi_first).double()
+    u_rec = cir(data=cir.dict2data(dic, dtype=torch.double))
+    loss = u_rec[:, 0, 1].real.sum()
+    loss.backward()
+    assert theta.grad is not None
+    torch.testing.assert_close(theta.grad, -torch.cos(theta.detach()), atol=1e-10, rtol=1e-10)
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda', 'mps'])
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
+def test_decomposer_and_clements_devices_and_dtypes(device, dtype):
+    if device == 'cuda' and not torch.cuda.is_available():
+        pytest.skip('CUDA is unavailable')
+    if device == 'mps' and not torch.backends.mps.is_available():
+        pytest.skip('MPS is unavailable')
+    if device == 'mps' and dtype == torch.float64:
+        pytest.skip('MPS does not support float64')
+
+    cdtype = torch.complex128 if dtype == torch.float64 else torch.complex64
+    u_b = torch.stack(
+        [
+            torch.tensor(unitary_group.rvs(4, random_state=21), dtype=cdtype),
+            torch.tensor(unitary_group.rvs(4, random_state=22), dtype=cdtype),
+        ],
+        dim=0,
+    ).to(device)
+
+    for method, phi_first in (('cssr', True), ('cssl', False)):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            _, _, dic = dq.UnitaryDecomposer(u_b, method).decomp()
+        assert len(caught) == 0, f'Unexpected warnings on {device}/{dtype}: {[str(w.message) for w in caught]}'
+        cir = dq.Clements(nmode=4, init_state=[0] * 4, cutoff=2, phi_first=phi_first).to(device=device, dtype=dtype)
+        data = cir.dict2data(dic, dtype=dtype)
+        assert data.device.type == device
+        assert data.dtype == dtype
+        assert data.shape == (2, 16)
+        u_rec = cir(data=data)
+        tol = 1e-4 if dtype == torch.float32 else 1e-11
+        torch.testing.assert_close(u_rec, u_b, atol=tol, rtol=tol)
+
+
+def test_decomposer_validation_and_warnings():
+    with pytest.raises(TypeError, match='numpy array or torch tensor'):
+        dq.UnitaryDecomposer([[1, 0], [0, 1]])  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match='square matrix'):
+        dq.UnitaryDecomposer(np.zeros((2, 3)))
+    with pytest.raises(TypeError, match=r'\(N, N\) or \(batch, N, N\)'):
+        dq.UnitaryDecomposer(torch.zeros((2, 3)))
+    with pytest.raises(TypeError, match=r'\(N, N\) or \(batch, N, N\)'):
+        dq.UnitaryDecomposer(torch.zeros((2, 2, 2, 2)))
+    with pytest.raises(LookupError, match='Unsupported decomposition method'):
+        dq.UnitaryDecomposer(np.eye(2), 'invalid').decomp()
+    with pytest.warns(UserWarning, match='unitary'):
+        dq.UnitaryDecomposer(2.0 * np.eye(2))
+    with pytest.warns(UserWarning, match='unitary'):
+        dq.UnitaryDecomposer(2.0 * torch.eye(2))

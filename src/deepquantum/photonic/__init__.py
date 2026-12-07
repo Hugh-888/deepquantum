@@ -8,7 +8,10 @@ from . import (
     distributed,
     draw,
     gate,
+    gradient,
     hafnian_,
+    hardware,
+    kensingtonian_,
     mapper,
     measurement,
     operation,
@@ -19,7 +22,8 @@ from . import (
     utils,
 )
 from .ansatz import Clements, GaussianBosonSampling, GraphGBS
-from .channel import PhotonLoss
+from .bargmann import BargmannPolyExp
+from .channel import DisplacementChannel, OPA, PhotonLoss
 from .circuit import DistributedQumodeCircuit, QumodeCircuit
 from .decompose import UnitaryDecomposer
 from .draw import DrawClements
@@ -46,12 +50,17 @@ from .gate import (
     Squeezing2,
     UAnyGate,
 )
+from .gradient import transmittance_grad
 from .hafnian_ import hafnian
+from .hardware import GaussianNoise, HardwareModel, Loss
+from .kensingtonian_ import kensingtonian
 from .mapper import UnitaryMapper
 from .measurement import GeneralBosonic, Generaldyne, Homodyne, PhotonNumberResolvingBosonic
 from .qmath import (
     cv_to_wigner,
+    delay_coefficients,
     fock_to_wigner,
+    group_probabilities,
     ladder_to_quadrature,
     permanent,
     quadrature_to_ladder,
@@ -62,10 +71,21 @@ from .qmath import (
     xpxp_to_xxpp,
     xxpp_to_xpxp,
 )
-from .state import BosonicState, CatState, DistributedFockState, FockState, FockStateBosonic, GKPState, GaussianState
+from .source import SinglePhotonSource, Submodes, ThermalSource
+from .state import (
+    BargmannState,
+    BosonicState,
+    CatState,
+    DistributedFockState,
+    FockState,
+    FockStateBosonic,
+    GKPState,
+    GaussianState,
+)
+from .submode import SubmodeResult
 from .tdm import QumodeCircuitTDM
 from .torontonian_ import torontonian
-from .utils import set_hbar, set_kappa, set_perm_chunksize
+from .utils import set_chunk_budget, set_hbar, set_kappa, set_perm_chunksize
 
 hbar = 2
 kappa = 2 ** (-0.5)

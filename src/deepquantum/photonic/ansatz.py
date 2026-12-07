@@ -6,6 +6,7 @@ from typing import Any
 import networkx as nx
 import numpy as np
 import torch
+from numpy.typing import ArrayLike
 from scipy.optimize import root
 
 from ..qmath import is_unitary
@@ -18,26 +19,9 @@ class Clements(QumodeCircuit):
     """Clements circuit."""
 
     def __init__(
-        self,
-        nmode: int,
-        init_state: Any,
-        cutoff: int | None = None,
-        basis: bool = True,
-        phi_first: bool = True,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
+        self, nmode: int, init_state: Any, cutoff: int | None = None, basis: bool = True, phi_first: bool = True
     ) -> None:
-        super().__init__(
-            nmode=nmode,
-            init_state=init_state,
-            cutoff=cutoff,
-            basis=basis,
-            name='Clements',
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
-        )
+        super().__init__(nmode=nmode, init_state=init_state, cutoff=cutoff, basis=basis, name='Clements')
         self.phi_first = phi_first
         wires1 = self.wires[1::2]
         wires2 = self.wires[2::2]
@@ -45,7 +29,8 @@ class Clements(QumodeCircuit):
             for wire in self.wires:
                 self.ps(wire, encode=True)
         for i in range(nmode):
-            if i % 2 == 1 - self.phi_first:
+            layer_idx = i if self.phi_first else nmode - 1 - i
+            if layer_idx % 2 == 0:
                 for j in range(len(wires1)):
                     self.mzi([wires1[j] - 1, wires1[j]], phi_first=phi_first, encode=True)
             else:
@@ -55,13 +40,15 @@ class Clements(QumodeCircuit):
             for wire in self.wires:
                 self.ps(wire, encode=True)
 
-    def dict2data(self, angle_dict: dict, dtype=torch.float) -> torch.Tensor:
+    def dict2data(self, angle_dict: dict, dtype: torch.dtype = torch.float) -> torch.Tensor:
         """Convert the dictionary of angles to the input data for the circuit."""
         angle_dict = angle_dict.copy()
-        for key in angle_dict:
-            angle = angle_dict[key]
+        batched = False
+        for key, angle in angle_dict.items():
             if not isinstance(angle, torch.Tensor):
-                angle = torch.tensor(angle)
+                angle = torch.tensor(angle, dtype=dtype)
+            if angle.ndim >= 1:
+                batched = True
             angle_dict[key] = angle.reshape(-1)
         data = []
         columns = np.array([0] * self.nmode)
@@ -72,7 +59,8 @@ class Clements(QumodeCircuit):
                 data.append(angle_dict[(i, columns[i])])
                 columns[i] += 1
         for i in range(self.nmode):
-            if i % 2 == 1 - self.phi_first:
+            layer_idx = i if self.phi_first else self.nmode - 1 - i
+            if layer_idx % 2 == 0:
                 for j in range(len(wires1)):
                     wire = wires1[j] - 1
                     if self.phi_first:
@@ -100,6 +88,8 @@ class Clements(QumodeCircuit):
             for i in range(self.nmode):
                 data.append(angle_dict[(i, columns[i])])
                 columns[i] += 1
+        if batched:
+            return torch.stack(data, dim=-1).to(dtype)
         return torch.cat(data).to(dtype)
 
 
@@ -115,9 +105,6 @@ class GaussianBosonSampling(QumodeCircuit):
         backend: str = 'gaussian',
         basis: bool = True,
         detector: str = 'pnrd',
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
         if not isinstance(squeezing, torch.Tensor):
             squeezing = torch.tensor(squeezing).reshape(-1)
@@ -129,16 +116,7 @@ class GaussianBosonSampling(QumodeCircuit):
         if cutoff is None:
             cutoff = 3
         super().__init__(
-            nmode=nmode,
-            init_state='vac',
-            cutoff=cutoff,
-            backend=backend,
-            basis=basis,
-            detector=detector,
-            name='GBS',
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
+            nmode=nmode, init_state='vac', cutoff=cutoff, backend=backend, basis=basis, detector=detector, name='GBS'
         )
         for i in range(self.nmode):
             self.s(i, squeezing[i])
@@ -149,14 +127,7 @@ class GraphGBS(GaussianBosonSampling):
     """Simulate Gaussian Boson Sampling for graph problems."""
 
     def __init__(
-        self,
-        adj_mat: Any,
-        cutoff: int | None = None,
-        mean_photon_num: int | None = None,
-        detector: str = 'pnrd',
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
+        self, adj_mat: Any, cutoff: int | None = None, mean_photon_num: int | None = None, detector: str = 'pnrd'
     ) -> None:
         if not isinstance(adj_mat, torch.Tensor):
             adj_mat = torch.tensor(adj_mat)
@@ -178,19 +149,16 @@ class GraphGBS(GaussianBosonSampling):
             backend='gaussian',
             basis=False,
             detector=detector,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
         )
         self.name = 'GraphGBS'
         self.to(adj_mat.dtype)
 
     @staticmethod
-    def norm_factor_c(n_num, lambd, trials=20):
+    def norm_factor_c(n_num: float, lambd: ArrayLike | torch.Tensor, trials: int = 20) -> list[float]:
         """Get the normalization factor c of squeezing parameters for given total mean photon numbers."""
         lambd = np.array(lambd)
 
-        def f(c, lambd, n_num):
+        def f(c: np.ndarray, lambd: np.ndarray, n_num: float) -> float:
             ave_n = (lambd * c) ** 2 / (1 - (lambd * c) ** 2)
             return sum(ave_n) - n_num
 

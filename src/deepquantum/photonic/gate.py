@@ -11,8 +11,10 @@ import deepquantum.photonic as dqp
 
 from ..qmath import is_unitary
 from ..utils import apply_complex_fix
+from .bargmann import BargmannPolyExp, _gaussian_bargmann, passive_bargmann
+from .gradient import _coupling_fields
 from .operation import Delay, Gate
-from .qmath import ladder_ops
+from .qmath import _times_i, ladder_ops
 
 
 class SingleGate(Gate):
@@ -27,9 +29,6 @@ class SingleGate(Gate):
         den_mat: Whether to use density matrix representation. Default: ``False``
         requires_grad: Whether the parameter is ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -41,13 +40,8 @@ class SingleGate(Gate):
         cutoff: int | None = None,
         den_mat: bool = False,
         requires_grad: bool = False,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
-        super().__init__(
-            name=name, nmode=nmode, wires=wires, cutoff=cutoff, den_mat=den_mat, noise=noise, mu=mu, sigma=sigma
-        )
+        super().__init__(name=name, nmode=nmode, wires=wires, cutoff=cutoff, den_mat=den_mat)
         assert len(self.wires) == 1, f'{self.name} must act on one mode'
         self.requires_grad = requires_grad
         self.init_para(inputs)
@@ -65,9 +59,6 @@ class DoubleGate(Gate):
         den_mat: Whether to use density matrix representation. Default: ``False``
         requires_grad: Whether the parameter is ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -79,15 +70,10 @@ class DoubleGate(Gate):
         cutoff: int | None = None,
         den_mat: bool = False,
         requires_grad: bool = False,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
         if wires is None:
             wires = [0, 1]
-        super().__init__(
-            name=name, nmode=nmode, wires=wires, cutoff=cutoff, den_mat=den_mat, noise=noise, mu=mu, sigma=sigma
-        )
+        super().__init__(name=name, nmode=nmode, wires=wires, cutoff=cutoff, den_mat=den_mat)
         assert len(self.wires) == 2, f'{self.name} must act on two modes'
         self.requires_grad = requires_grad
         self.init_para(inputs)
@@ -129,9 +115,6 @@ class PhaseShift(SingleGate):
         den_mat: Whether to use density matrix representation. Default: ``False``
         requires_grad: Whether the parameter is ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
         inv_mode: Whether the rotation in the phase space is clockwise. Default: ``False``
     """
 
@@ -143,9 +126,6 @@ class PhaseShift(SingleGate):
         cutoff: int | None = None,
         den_mat: bool = False,
         requires_grad: bool = False,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
         inv_mode: bool = False,
     ) -> None:
         self.inv_mode = inv_mode
@@ -157,9 +137,6 @@ class PhaseShift(SingleGate):
             cutoff=cutoff,
             den_mat=den_mat,
             requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
         )
         self.npara = 1
 
@@ -171,8 +148,6 @@ class PhaseShift(SingleGate):
             inputs = torch.rand(1)[0] * 2 * torch.pi
         elif not isinstance(inputs, (torch.Tensor, nn.Parameter)):
             inputs = torch.tensor(inputs, dtype=torch.float)
-        if self.noise:
-            inputs = inputs + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
         return inputs
 
     def get_matrix(self, theta: Any) -> torch.Tensor:
@@ -181,7 +156,7 @@ class PhaseShift(SingleGate):
         theta = self.inputs_to_tensor(theta)
         if self.inv_mode:
             theta = -theta
-        return torch.exp(1j * theta).reshape(1, 1)
+        return torch.exp(_times_i(theta)).reshape(1, 1)
 
     def update_matrix(self) -> torch.Tensor:
         """Update the local unitary matrix acting on creation operators."""
@@ -211,12 +186,13 @@ class PhaseShift(SingleGate):
         self.vector_xp = vector_xp.detach()
         return matrix_xp, vector_xp
 
+    def get_bargmann(self) -> BargmannPolyExp:
+        """Get the Bargmann representation of the gate."""
+        return passive_bargmann(self.update_matrix())
+
     def init_para(self, inputs: Any = None) -> None:
         """Initialize the parameters."""
-        noise = self.noise
-        self.noise = False
         theta = self.inputs_to_tensor(inputs)
-        self.noise = noise
         if self.requires_grad:
             self.theta = nn.Parameter(theta)
         else:
@@ -275,9 +251,6 @@ class BeamSplitter(DoubleGate):
         den_mat: Whether to use density matrix representation. Default: ``False``
         requires_grad: Whether the parameters are ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -288,9 +261,6 @@ class BeamSplitter(DoubleGate):
         cutoff: int | None = None,
         den_mat: bool = False,
         requires_grad: bool = False,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
         super().__init__(
             name='BeamSplitter',
@@ -300,9 +270,6 @@ class BeamSplitter(DoubleGate):
             cutoff=cutoff,
             den_mat=den_mat,
             requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
         )
         self.npara = 2
 
@@ -318,14 +285,6 @@ class BeamSplitter(DoubleGate):
             theta = torch.tensor(theta, dtype=torch.float)
         if not isinstance(phi, (torch.Tensor, nn.Parameter)):
             phi = torch.tensor(phi, dtype=torch.float)
-        if self.noise:
-            theta, phi = self._add_noise(theta, phi)
-        return theta, phi
-
-    def _add_noise(self, theta: torch.Tensor, phi: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Add Gaussian noise to the parameters."""
-        theta = theta + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
-        phi = phi + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
         return theta, phi
 
     def get_matrix(self, theta: Any, phi: Any) -> torch.Tensor:
@@ -334,9 +293,8 @@ class BeamSplitter(DoubleGate):
         theta, phi = self.inputs_to_tensor([theta, phi])
         cos = torch.cos(theta) + 0j
         sin = torch.sin(theta) + 0j
-        e_m_ip = torch.exp(-1j * phi)
-        e_ip = torch.exp(1j * phi)
-        return torch.stack([cos, -e_m_ip * sin, e_ip * sin, cos]).reshape(2, 2)
+        i_phi = _times_i(phi)
+        return torch.stack([cos, -torch.exp(-i_phi) * sin, torch.exp(i_phi) * sin, cos]).reshape(2, 2)
 
     def update_matrix(self) -> torch.Tensor:
         """Update the local unitary matrix acting on creation operators."""
@@ -392,12 +350,13 @@ class BeamSplitter(DoubleGate):
         self.vector_xp = vector_xp.detach()
         return matrix_xp, vector_xp
 
+    def get_bargmann(self) -> BargmannPolyExp:
+        """Get the Bargmann representation of the gate."""
+        return passive_bargmann(self.update_matrix())
+
     def init_para(self, inputs: Any = None) -> None:
         """Initialize the parameters."""
-        noise = self.noise
-        self.noise = False
         theta, phi = self.inputs_to_tensor(inputs)
-        self.noise = noise
         if self.requires_grad:
             self.theta = nn.Parameter(theta)
             self.phi = nn.Parameter(phi)
@@ -470,9 +429,6 @@ class MZI(BeamSplitter):
         phi_first: Whether :math:`\phi` is the first phase shifter. Default: ``True``
         requires_grad: Whether the parameters are ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -484,21 +440,10 @@ class MZI(BeamSplitter):
         den_mat: bool = False,
         phi_first: bool = True,
         requires_grad: bool = False,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
         self.phi_first = phi_first
         super().__init__(
-            inputs=inputs,
-            nmode=nmode,
-            wires=wires,
-            cutoff=cutoff,
-            den_mat=den_mat,
-            requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
+            inputs=inputs, nmode=nmode, wires=wires, cutoff=cutoff, den_mat=den_mat, requires_grad=requires_grad
         )
         self.name = 'MZI'
 
@@ -508,9 +453,9 @@ class MZI(BeamSplitter):
         theta, phi = self.inputs_to_tensor([theta, phi])
         cos = torch.cos(theta / 2) + 0j
         sin = torch.sin(theta / 2) + 0j
-        e_it = torch.exp(1j * theta / 2)
-        e_ip = torch.exp(1j * phi)
-        mat = 1j * e_it * torch.stack([e_ip * sin, cos, e_ip * cos, -sin]).reshape(2, 2)
+        e_it = torch.exp(_times_i(theta) / 2)
+        e_ip = torch.exp(_times_i(phi))
+        mat = _times_i(e_it) * torch.stack([e_ip * sin, cos, e_ip * cos, -sin]).reshape(2, 2)
         if not self.phi_first:
             mat = mat.T
         return mat
@@ -560,9 +505,6 @@ class BeamSplitterTheta(BeamSplitter):
         den_mat: Whether to use density matrix representation. Default: ``False``
         requires_grad: Whether the parameter is ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -573,37 +515,21 @@ class BeamSplitterTheta(BeamSplitter):
         cutoff: int | None = None,
         den_mat: bool = False,
         requires_grad: bool = False,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
         super().__init__(
-            inputs=inputs,
-            nmode=nmode,
-            wires=wires,
-            cutoff=cutoff,
-            den_mat=den_mat,
-            requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
+            inputs=inputs, nmode=nmode, wires=wires, cutoff=cutoff, den_mat=den_mat, requires_grad=requires_grad
         )
         self.npara = 1
-
-    def _add_noise(self, theta: torch.Tensor, phi: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Add Gaussian noise to the parameters."""
-        theta = theta + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
-        return theta, phi
 
     def init_para(self, inputs: Any = None) -> None:
         """Initialize the parameters."""
         if inputs is None:
             inputs = torch.rand(1)[0] * 2 * torch.pi
-        noise = self.noise
-        self.noise = False
+        elif isinstance(inputs, (list, tuple)) and len(inputs) == 1 and isinstance(inputs[0], torch.Tensor):
+            # A delay passes a one-element slice. Keep its buffer shape and the original autograd graph.
+            inputs = inputs[0].reshape(1)
         theta, phi = self.inputs_to_tensor([inputs, torch.pi / 2])
         phi = phi.to(theta.device, theta.dtype)
-        self.noise = noise
         if self.requires_grad:
             self.theta = nn.Parameter(theta)
         else:
@@ -657,9 +583,6 @@ class BeamSplitterPhi(BeamSplitter):
         den_mat: Whether to use density matrix representation. Default: ``False``
         requires_grad: Whether the parameter is ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -670,37 +593,18 @@ class BeamSplitterPhi(BeamSplitter):
         cutoff: int | None = None,
         den_mat: bool = False,
         requires_grad: bool = False,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
         super().__init__(
-            inputs=inputs,
-            nmode=nmode,
-            wires=wires,
-            cutoff=cutoff,
-            den_mat=den_mat,
-            requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
+            inputs=inputs, nmode=nmode, wires=wires, cutoff=cutoff, den_mat=den_mat, requires_grad=requires_grad
         )
         self.npara = 1
-
-    def _add_noise(self, theta: torch.Tensor, phi: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Add Gaussian noise to the parameters."""
-        phi = phi + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
-        return theta, phi
 
     def init_para(self, inputs: Any = None) -> None:
         """Initialize the parameters."""
         if inputs is None:
             inputs = torch.rand(1)[0] * 2 * torch.pi
-        noise = self.noise
-        self.noise = False
         theta, phi = self.inputs_to_tensor([torch.pi / 4, inputs])
         theta = theta.to(phi.device, phi.dtype)
-        self.noise = noise
         if self.requires_grad:
             self.phi = nn.Parameter(phi)
         else:
@@ -778,9 +682,6 @@ class BeamSplitterSingle(BeamSplitter):
             Default: ``'rx'``
         requires_grad: Whether the parameter is ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -792,21 +693,10 @@ class BeamSplitterSingle(BeamSplitter):
         den_mat: bool = False,
         convention: str = 'rx',
         requires_grad: bool = False,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
         self.convention = convention
         super().__init__(
-            inputs=inputs,
-            nmode=nmode,
-            wires=wires,
-            cutoff=cutoff,
-            den_mat=den_mat,
-            requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
+            inputs=inputs, nmode=nmode, wires=wires, cutoff=cutoff, den_mat=den_mat, requires_grad=requires_grad
         )
         self.npara = 1
 
@@ -818,22 +708,22 @@ class BeamSplitterSingle(BeamSplitter):
             inputs = torch.rand(1)[0] * 4 * torch.pi
         elif not isinstance(inputs, (torch.Tensor, nn.Parameter)):
             inputs = torch.tensor(inputs, dtype=torch.float)
-        if self.noise:
-            inputs = inputs + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
         return inputs
 
     def get_matrix(self, theta: Any) -> torch.Tensor:
         """Get the local unitary matrix acting on creation operators."""
         # correspond to: U a^+ U^+ = u^T @ a^+
         theta = self.inputs_to_tensor(theta)
+        if self.convention == 'h':
+            cos, sin = _coupling_fields(theta)
+            return torch.stack([cos, sin, sin, -cos]).reshape(2, 2) + 0j
         cos = torch.cos(theta / 2) + 0j
         sin = torch.sin(theta / 2) + 0j
         if self.convention == 'rx':
-            return torch.stack([cos, 1j * sin, 1j * sin, cos]).reshape(2, 2)
+            i_sin = _times_i(sin)
+            return torch.stack([cos, i_sin, i_sin, cos]).reshape(2, 2)
         elif self.convention == 'ry':
             return torch.stack([cos, -sin, sin, cos]).reshape(2, 2)
-        elif self.convention == 'h':
-            return torch.stack([cos, sin, sin, -cos]).reshape(2, 2)
 
     def update_matrix(self) -> torch.Tensor:
         """Update the local unitary matrix acting on creation operators."""
@@ -862,10 +752,7 @@ class BeamSplitterSingle(BeamSplitter):
 
     def init_para(self, inputs: Any = None) -> None:
         """Initialize the parameters."""
-        noise = self.noise
-        self.noise = False
         theta = self.inputs_to_tensor(inputs)
-        self.noise = noise
         if self.requires_grad:
             self.theta = nn.Parameter(theta)
         else:
@@ -907,7 +794,7 @@ class UAnyGate(Gate):
                 minmax = [0, nmode - 1]
             self._check_minmax(minmax)
             wires = list(range(minmax[0], minmax[1] + 1))
-        super().__init__(name=name, nmode=nmode, wires=wires, cutoff=cutoff, den_mat=den_mat, noise=False)
+        super().__init__(name=name, nmode=nmode, wires=wires, cutoff=cutoff, den_mat=den_mat)
         self.minmax = [min(self.wires), max(self.wires)]
         if not isinstance(unitary, torch.Tensor):
             unitary = torch.tensor(unitary, dtype=torch.cfloat).reshape(-1, len(self.wires))
@@ -993,6 +880,10 @@ class UAnyGate(Gate):
         self.vector_xp = vector_xp.detach()
         return matrix_xp, vector_xp
 
+    def get_bargmann(self) -> BargmannPolyExp:
+        """Get the Bargmann representation of the gate."""
+        return passive_bargmann(self.update_matrix())
+
 
 class Squeezing(SingleGate):
     r"""Squeezing gate.
@@ -1024,9 +915,6 @@ class Squeezing(SingleGate):
         den_mat: Whether to use density matrix representation. Default: ``False``
         requires_grad: Whether the parameters are ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -1037,9 +925,6 @@ class Squeezing(SingleGate):
         cutoff: int | None = None,
         den_mat: bool = False,
         requires_grad: bool = False,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
         super().__init__(
             name='Squeezing',
@@ -1049,9 +934,6 @@ class Squeezing(SingleGate):
             cutoff=cutoff,
             den_mat=den_mat,
             requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
         )
         self.npara = 2
 
@@ -1067,9 +949,6 @@ class Squeezing(SingleGate):
             r = torch.tensor(r, dtype=torch.float)
         if not isinstance(theta, (torch.Tensor, nn.Parameter)):
             theta = torch.tensor(theta, dtype=torch.float)
-        if self.noise:
-            r = r + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
-            theta = theta + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
         return r, theta
 
     def get_matrix(self, r: Any, theta: Any) -> torch.Tensor:
@@ -1135,12 +1014,30 @@ class Squeezing(SingleGate):
         self.vector_xp = vector_xp.detach()
         return matrix_xp, vector_xp
 
+    def get_bargmann(self) -> BargmannPolyExp:
+        r"""Get the Bargmann representation of the gate.
+
+        The output variable ``z`` precedes the input variable ``w``:
+
+        .. math::
+
+            K(z,w) = \frac{1}{\sqrt{\cosh r}}\,
+                \exp\!\left[
+                    -\frac{e^{i\theta}\tanh r}{2}\,z^2
+                    + \operatorname{sech}r\,zw
+                    + \frac{e^{-i\theta}\tanh r}{2}\,w^2
+                \right].
+        """
+        r, theta = self.inputs_to_tensor([self.r, self.theta])
+        phase = torch.exp(_times_i(theta))
+        tanh = torch.tanh(r) + 0j
+        sech = 1 / torch.cosh(r) + 0j
+        mat_a = torch.stack([-phase * tanh, sech, sech, tanh / phase]).reshape(2, 2)
+        return _gaussian_bargmann(mat_a, mat_a.new_zeros(2), torch.cosh(r) ** -0.5)
+
     def init_para(self, inputs: Any = None) -> None:
         """Initialize the parameters."""
-        noise = self.noise
-        self.noise = False
         r, theta = self.inputs_to_tensor(inputs)
-        self.noise = noise
         if self.requires_grad:
             self.r = nn.Parameter(r)
             self.theta = nn.Parameter(theta)
@@ -1190,9 +1087,6 @@ class Squeezing2(DoubleGate):
         den_mat: Whether to use density matrix representation. Default: ``False``
         requires_grad: Whether the parameters are ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -1203,9 +1097,6 @@ class Squeezing2(DoubleGate):
         cutoff: int | None = None,
         den_mat: bool = False,
         requires_grad: bool = False,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
         super().__init__(
             name='Squeezing2',
@@ -1215,9 +1106,6 @@ class Squeezing2(DoubleGate):
             cutoff=cutoff,
             den_mat=den_mat,
             requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
         )
         self.npara = 2
 
@@ -1233,9 +1121,6 @@ class Squeezing2(DoubleGate):
             r = torch.tensor(r, dtype=torch.float)
         if not isinstance(theta, (torch.Tensor, nn.Parameter)):
             theta = torch.tensor(theta, dtype=torch.float)
-        if self.noise:
-            r = r + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
-            theta = theta + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
         return r, theta
 
     def get_matrix(self, r: Any, theta: Any) -> torch.Tensor:
@@ -1314,12 +1199,51 @@ class Squeezing2(DoubleGate):
         self.vector_xp = vector_xp.detach()
         return matrix_xp, vector_xp
 
+    def get_bargmann(self) -> BargmannPolyExp:
+        r"""Get the Bargmann representation of the gate.
+
+        Output variables precede input variables, in order ``(z1, z2, w1, w2)``:
+
+        .. math::
+
+            K = \operatorname{sech}r\,
+                \exp\!\left[
+                    e^{i\theta}\tanh r\,z_1 z_2
+                    + \operatorname{sech}r\,(z_1 w_1 + z_2 w_2)
+                    - e^{-i\theta}\tanh r\,w_1 w_2
+                \right].
+        """
+        r, theta = self.inputs_to_tensor([self.r, self.theta])
+        phase = torch.exp(_times_i(theta))
+        tanh = torch.tanh(r) + 0j
+        sech = 1 / torch.cosh(r) + 0j
+        zero = torch.zeros_like(sech)
+        zz, ww = phase * tanh, -tanh / phase
+        mat_a = torch.stack(
+            [
+                zero,
+                zz,
+                sech,
+                zero,
+                zz,
+                zero,
+                zero,
+                sech,
+                sech,
+                zero,
+                zero,
+                ww,
+                zero,
+                sech,
+                ww,
+                zero,
+            ]
+        ).reshape(4, 4)
+        return _gaussian_bargmann(mat_a, mat_a.new_zeros(4), sech)
+
     def init_para(self, inputs: Any = None) -> None:
         """Initialize the parameters."""
-        noise = self.noise
-        self.noise = False
         r, theta = self.inputs_to_tensor(inputs)
-        self.noise = noise
         if self.requires_grad:
             self.r = nn.Parameter(r)
             self.theta = nn.Parameter(theta)
@@ -1363,9 +1287,6 @@ class Displacement(SingleGate):
         den_mat: Whether to use density matrix representation. Default: ``False``
         requires_grad: Whether the parameters are ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -1376,9 +1297,6 @@ class Displacement(SingleGate):
         cutoff: int | None = None,
         den_mat: bool = False,
         requires_grad: bool = False,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
         super().__init__(
             name='Displacement',
@@ -1388,9 +1306,6 @@ class Displacement(SingleGate):
             cutoff=cutoff,
             den_mat=den_mat,
             requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
         )
         self.npara = 2
 
@@ -1406,14 +1321,6 @@ class Displacement(SingleGate):
             r = torch.tensor(r, dtype=torch.float)
         if not isinstance(theta, (torch.Tensor, nn.Parameter)):
             theta = torch.tensor(theta, dtype=torch.float)
-        if self.noise:
-            r, theta = self._add_noise(r, theta)
-        return r, theta
-
-    def _add_noise(self, r: torch.Tensor, theta: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Add Gaussian noise to the parameters."""
-        r = r + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
-        theta = theta + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
         return r, theta
 
     def get_matrix(self, r: Any, theta: Any) -> torch.Tensor:
@@ -1435,8 +1342,9 @@ class Displacement(SingleGate):
         """
         r, theta = self.inputs_to_tensor([r, theta])
         sqrt = torch.sqrt(torch.arange(self.cutoff, dtype=r.dtype, device=r.device))
-        alpha = r * torch.exp(1j * theta)
-        alpha_c = r * torch.exp(-1j * theta)
+        phase = _times_i(theta)
+        alpha = r * torch.exp(phase)
+        alpha_c = r * torch.exp(-phase)
         tran_mat = alpha.new_zeros([self.cutoff] * 2)
         tran_mat[0, 0] = torch.exp(-(r**2) / 2)
         # rank 1
@@ -1470,12 +1378,29 @@ class Displacement(SingleGate):
         self.vector_xp = vector_xp.detach()
         return matrix_xp, vector_xp
 
+    def get_bargmann(self) -> BargmannPolyExp:
+        r"""Get the Bargmann representation of the gate.
+
+        The displacement is :math:`\alpha = r e^{i\theta}`.
+        The output variable ``z`` precedes the input variable ``w``:
+
+        .. math::
+
+            K(z,w) = e^{-|\alpha|^2/2}\,
+                \exp\!\left(\alpha z - \bar\alpha w + zw\right).
+        """
+        r, theta = self.inputs_to_tensor([self.r, self.theta])
+        alpha = r * torch.exp(_times_i(theta))
+        zero, one = torch.zeros_like(alpha), torch.ones_like(alpha)
+        mat_a = torch.stack([zero, one, one, zero]).reshape(2, 2)
+        vec_b = torch.stack([alpha, -alpha.conj()])
+        # A smooth squared modulus retains the displacement derivative at the vacuum.
+        coeff_c = torch.exp(-(alpha.real**2 + alpha.imag**2) / 2)
+        return _gaussian_bargmann(mat_a, vec_b, coeff_c)
+
     def init_para(self, inputs: Any = None) -> None:
         """Initialize the parameters."""
-        noise = self.noise
-        self.noise = False
         r, theta = self.inputs_to_tensor(inputs)
-        self.noise = noise
         if self.requires_grad:
             self.r = nn.Parameter(r)
             self.theta = nn.Parameter(theta)
@@ -1518,9 +1443,6 @@ class DisplacementPosition(Displacement):
         den_mat: Whether to use density matrix representation. Default: ``False``
         requires_grad: Whether the parameter is ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -1531,39 +1453,20 @@ class DisplacementPosition(Displacement):
         cutoff: int | None = None,
         den_mat: bool = False,
         requires_grad: bool = False,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
         super().__init__(
-            inputs=inputs,
-            nmode=nmode,
-            wires=wires,
-            cutoff=cutoff,
-            den_mat=den_mat,
-            requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
+            inputs=inputs, nmode=nmode, wires=wires, cutoff=cutoff, den_mat=den_mat, requires_grad=requires_grad
         )
         self.name = 'DisplacementPosition'
         self.npara = 1
-
-    def _add_noise(self, r: torch.Tensor, theta: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Add Gaussian noise to the parameters."""
-        r = r + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
-        return r, theta
 
     def init_para(self, inputs: Any = None) -> None:
         """Initialize the parameters."""
         if inputs is None:
             inputs = torch.rand(1)[0] * 2 - 1
         inputs = inputs * dqp.kappa / dqp.hbar**0.5
-        noise = self.noise
-        self.noise = False
         r, theta = self.inputs_to_tensor([inputs, 0])
         theta = theta.to(r.device, r.dtype)
-        self.noise = noise
         if self.requires_grad:
             self.r = nn.Parameter(r)
         else:
@@ -1602,9 +1505,6 @@ class DisplacementMomentum(Displacement):
         den_mat: Whether to use density matrix representation. Default: ``False``
         requires_grad: Whether the parameter is ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -1615,39 +1515,20 @@ class DisplacementMomentum(Displacement):
         cutoff: int | None = None,
         den_mat: bool = False,
         requires_grad: bool = False,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
         super().__init__(
-            inputs=inputs,
-            nmode=nmode,
-            wires=wires,
-            cutoff=cutoff,
-            den_mat=den_mat,
-            requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
+            inputs=inputs, nmode=nmode, wires=wires, cutoff=cutoff, den_mat=den_mat, requires_grad=requires_grad
         )
         self.name = 'DisplacementMomentum'
         self.npara = 1
-
-    def _add_noise(self, r: torch.Tensor, theta: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Add Gaussian noise to the parameters."""
-        r = r + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
-        return r, theta
 
     def init_para(self, inputs: Any = None) -> None:
         """Initialize the parameters."""
         if inputs is None:
             inputs = torch.rand(1)[0] * 2 - 1
         inputs = inputs * dqp.kappa / dqp.hbar**0.5
-        noise = self.noise
-        self.noise = False
         r, theta = self.inputs_to_tensor([inputs, torch.pi / 2])
         theta = theta.to(r.device, r.dtype)
-        self.noise = noise
         if self.requires_grad:
             self.r = nn.Parameter(r)
         else:
@@ -1720,9 +1601,6 @@ class QuadraticPhase(SingleGate):
         den_mat: Whether to use density matrix representation. Default: ``False``
         requires_grad: Whether the parameters are ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -1733,9 +1611,6 @@ class QuadraticPhase(SingleGate):
         cutoff: int | None = None,
         den_mat: bool = False,
         requires_grad: bool = False,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
         super().__init__(
             name='QuadraticPhase',
@@ -1745,9 +1620,6 @@ class QuadraticPhase(SingleGate):
             cutoff=cutoff,
             den_mat=den_mat,
             requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
         )
         self.npara = 1
 
@@ -1759,8 +1631,6 @@ class QuadraticPhase(SingleGate):
             inputs = torch.rand(1)[0]
         if not isinstance(inputs, torch.Tensor):
             inputs = torch.tensor(inputs, dtype=torch.float)
-        if self.noise:
-            inputs = inputs + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
         return inputs
 
     def get_matrix(self, s: Any) -> torch.Tensor:
@@ -1782,7 +1652,6 @@ class QuadraticPhase(SingleGate):
         r = torch.arccosh((1 + s**2 / 4) ** 0.5)
         theta = torch.arctan(s / 2)
         phi = -torch.sign(s) * torch.pi / 2 - theta
-        # noise already in s
         mat_s = Squeezing([r, phi], cutoff=self.cutoff).update_matrix_state()
         mat_ps = PhaseShift(theta, cutoff=self.cutoff).update_matrix_state()
         return mat_ps @ mat_s
@@ -1809,10 +1678,7 @@ class QuadraticPhase(SingleGate):
 
     def init_para(self, inputs: Any = None) -> None:
         """Initialize the parameters."""
-        noise = self.noise
-        self.noise = False
         s = self.inputs_to_tensor(inputs)
-        self.noise = noise
         if self.requires_grad:
             self.s = nn.Parameter(s)
         else:
@@ -1899,9 +1765,6 @@ class ControlledX(DoubleGate):
         den_mat: Whether to use density matrix representation. Default: ``False``
         requires_grad: Whether the parameters are ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -1912,9 +1775,6 @@ class ControlledX(DoubleGate):
         cutoff: int | None = None,
         den_mat: bool = False,
         requires_grad: bool = False,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
         super().__init__(
             name='ControlledX',
@@ -1924,9 +1784,6 @@ class ControlledX(DoubleGate):
             cutoff=cutoff,
             den_mat=den_mat,
             requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
         )
         self.npara = 1
 
@@ -1938,8 +1795,6 @@ class ControlledX(DoubleGate):
             inputs = torch.rand(1)[0]
         if not isinstance(inputs, torch.Tensor):
             inputs = torch.tensor(inputs, dtype=torch.float)
-        if self.noise:
-            inputs = inputs + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
         return inputs
 
     def get_matrix(self, s: Any) -> torch.Tensor:
@@ -1964,7 +1819,6 @@ class ControlledX(DoubleGate):
         zero = s.new_zeros(1)
         r = torch.arcsinh(-s / 2)
         theta = torch.atan2(-1 / torch.cosh(r), -torch.tanh(r)) / 2
-        # noise already in s
         mat_bs1 = BeamSplitter([theta, zero], cutoff=self.cutoff).update_matrix_state()
         mat_s1 = Squeezing([r, zero], cutoff=self.cutoff).update_matrix_state()
         mat_s2 = Squeezing([-r, zero], cutoff=self.cutoff).update_matrix_state()
@@ -1996,10 +1850,7 @@ class ControlledX(DoubleGate):
 
     def init_para(self, inputs: Any = None) -> None:
         """Initialize the parameters."""
-        noise = self.noise
-        self.noise = False
         s = self.inputs_to_tensor(inputs)
-        self.noise = noise
         if self.requires_grad:
             self.s = nn.Parameter(s)
         else:
@@ -2082,9 +1933,6 @@ class ControlledZ(DoubleGate):
         den_mat: Whether to use density matrix representation. Default: ``False``
         requires_grad: Whether the parameters are ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -2095,9 +1943,6 @@ class ControlledZ(DoubleGate):
         cutoff: int | None = None,
         den_mat: bool = False,
         requires_grad: bool = False,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
         super().__init__(
             name='ControlledZ',
@@ -2107,9 +1952,6 @@ class ControlledZ(DoubleGate):
             cutoff=cutoff,
             den_mat=den_mat,
             requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
         )
         self.npara = 1
 
@@ -2121,8 +1963,6 @@ class ControlledZ(DoubleGate):
             inputs = torch.rand(1)[0]
         if not isinstance(inputs, torch.Tensor):
             inputs = torch.tensor(inputs, dtype=torch.float)
-        if self.noise:
-            inputs = inputs + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
         return inputs
 
     def get_matrix(self, s: Any) -> torch.Tensor:
@@ -2145,7 +1985,6 @@ class ControlledZ(DoubleGate):
         """Get the local transformation matrix acting on Fock state tensors."""
         s = self.inputs_to_tensor(s)
         theta = torch.tensor(torch.pi / 2, dtype=s.dtype, device=s.device)
-        # noise already in s
         mat_ps1 = PhaseShift(-theta, cutoff=self.cutoff).update_matrix_state()
         mat_cx = ControlledX(s, cutoff=self.cutoff).update_matrix_state()
         mat_ps2 = PhaseShift(theta, cutoff=self.cutoff).update_matrix_state()
@@ -2175,10 +2014,7 @@ class ControlledZ(DoubleGate):
 
     def init_para(self, inputs: Any = None) -> None:
         """Initialize the parameters."""
-        noise = self.noise
-        self.noise = False
         s = self.inputs_to_tensor(inputs)
-        self.noise = noise
         if self.requires_grad:
             self.s = nn.Parameter(s)
         else:
@@ -2218,9 +2054,6 @@ class CubicPhase(SingleGate):
         den_mat: Whether to use density matrix representation. Default: ``False``
         requires_grad: Whether the parameters are ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -2231,9 +2064,6 @@ class CubicPhase(SingleGate):
         cutoff: int | None = None,
         den_mat: bool = False,
         requires_grad: bool = False,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
         super().__init__(
             name='CubicPhase',
@@ -2243,9 +2073,6 @@ class CubicPhase(SingleGate):
             cutoff=cutoff,
             den_mat=den_mat,
             requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
         )
         self.npara = 1
 
@@ -2257,8 +2084,6 @@ class CubicPhase(SingleGate):
             inputs = torch.rand(1)[0]
         if not isinstance(inputs, torch.Tensor):
             inputs = torch.tensor(inputs, dtype=torch.float)
-        if self.noise:
-            inputs = inputs + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
         return inputs
 
     def get_matrix_state(self, gamma: Any) -> torch.Tensor:
@@ -2275,10 +2100,7 @@ class CubicPhase(SingleGate):
 
     def init_para(self, inputs: Any = None) -> None:
         """Initialize the parameters."""
-        noise = self.noise
-        self.noise = False
         gamma = self.inputs_to_tensor(inputs)
-        self.noise = noise
         if self.requires_grad:
             self.gamma = nn.Parameter(gamma)
         else:
@@ -2314,9 +2136,6 @@ class Kerr(SingleGate):
         den_mat: Whether to use density matrix representation. Default: ``False``
         requires_grad: Whether the parameters are ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -2327,9 +2146,6 @@ class Kerr(SingleGate):
         cutoff: int | None = None,
         den_mat: bool = False,
         requires_grad: bool = False,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
         super().__init__(
             name='Kerr',
@@ -2339,9 +2155,6 @@ class Kerr(SingleGate):
             cutoff=cutoff,
             den_mat=den_mat,
             requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
         )
         self.npara = 1
 
@@ -2353,8 +2166,6 @@ class Kerr(SingleGate):
             inputs = torch.rand(1)[0]
         if not isinstance(inputs, torch.Tensor):
             inputs = torch.tensor(inputs, dtype=torch.float)
-        if self.noise:
-            inputs = inputs + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
         return inputs
 
     def get_matrix_state(self, kappa: Any) -> torch.Tensor:
@@ -2370,10 +2181,7 @@ class Kerr(SingleGate):
 
     def init_para(self, inputs: Any = None) -> None:
         """Initialize the parameters."""
-        noise = self.noise
-        self.noise = False
         kappa = self.inputs_to_tensor(inputs)
-        self.noise = noise
         if self.requires_grad:
             self.kappa = nn.Parameter(kappa)
         else:
@@ -2413,9 +2221,6 @@ class CrossKerr(DoubleGate):
         den_mat: Whether to use density matrix representation. Default: ``False``
         requires_grad: Whether the parameters are ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -2426,9 +2231,6 @@ class CrossKerr(DoubleGate):
         cutoff: int | None = None,
         den_mat: bool = False,
         requires_grad: bool = False,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
         super().__init__(
             name='CrossKerr',
@@ -2438,9 +2240,6 @@ class CrossKerr(DoubleGate):
             cutoff=cutoff,
             den_mat=den_mat,
             requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
         )
         self.npara = 1
 
@@ -2452,8 +2251,6 @@ class CrossKerr(DoubleGate):
             inputs = torch.rand(1)[0]
         if not isinstance(inputs, torch.Tensor):
             inputs = torch.tensor(inputs, dtype=torch.float)
-        if self.noise:
-            inputs = inputs + torch.normal(self.mu, self.sigma, size=(1,)).squeeze()
         return inputs
 
     def get_matrix_state(self, kappa: Any) -> torch.Tensor:
@@ -2470,10 +2267,7 @@ class CrossKerr(DoubleGate):
 
     def init_para(self, inputs: Any = None) -> None:
         """Initialize the parameters."""
-        noise = self.noise
-        self.noise = False
         kappa = self.inputs_to_tensor(inputs)
-        self.noise = noise
         if self.requires_grad:
             self.kappa = nn.Parameter(kappa)
         else:
@@ -2488,7 +2282,7 @@ class DelayBS(Delay):
 
     Args:
         inputs: The parameters of the gate. Default: ``None``
-        ntau: The number of modes in the delay loop. Default: 1
+        ntau: The delay in time bins, equal to the number of modes held in the loop. Default: 1
         nmode: The number of spatial modes that the quantum operation acts on. Default: 1
         wires: The indices of the modes that the quantum operation acts on. Default: ``None``
         cutoff: The Fock space truncation. Default: ``None``
@@ -2496,9 +2290,6 @@ class DelayBS(Delay):
         requires_grad: Whether the parameters are ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
         loop_gates: The list of gates added to the delay loop. Default: ``None``
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -2511,44 +2302,13 @@ class DelayBS(Delay):
         den_mat: bool = False,
         requires_grad: bool = False,
         loop_gates: list | None = None,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
-        super().__init__(
-            name='DelayBS',
-            ntau=ntau,
-            nmode=nmode,
-            wires=wires,
-            cutoff=cutoff,
-            den_mat=den_mat,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
-        )
+        super().__init__(name='DelayBS', ntau=ntau, nmode=nmode, wires=wires, cutoff=cutoff, den_mat=den_mat)
         self.requires_grad = requires_grad
         bs = BeamSplitterTheta(
-            inputs=None,
-            nmode=2,
-            wires=None,
-            cutoff=cutoff,
-            den_mat=den_mat,
-            requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
+            inputs=None, nmode=2, wires=None, cutoff=cutoff, den_mat=den_mat, requires_grad=requires_grad
         )
-        ps = PhaseShift(
-            inputs=None,
-            nmode=1,
-            wires=None,
-            cutoff=cutoff,
-            den_mat=den_mat,
-            requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
-        )
+        ps = PhaseShift(inputs=None, nmode=1, wires=None, cutoff=cutoff, den_mat=den_mat, requires_grad=requires_grad)
         self.gates.append(bs)
         self.gates.append(ps)
         self.npara = 2
@@ -2559,11 +2319,11 @@ class DelayBS(Delay):
                 self.npara += gate.npara
 
     @property
-    def theta(self):
+    def theta(self) -> torch.Tensor:
         return self.gates[0].theta
 
     @property
-    def phi(self):
+    def phi(self) -> torch.Tensor:
         return self.gates[1].theta
 
     def extra_repr(self) -> str:
@@ -2575,7 +2335,7 @@ class DelayMZI(Delay):
 
     Args:
         inputs: The parameters of the gate. Default: ``None``
-        ntau: The number of modes in the delay loop. Default: 1
+        ntau: The delay in time bins, equal to the number of modes held in the loop. Default: 1
         nmode: The number of spatial modes that the quantum operation acts on. Default: 1
         wires: The indices of the modes that the quantum operation acts on. Default: ``None``
         cutoff: The Fock space truncation. Default: ``None``
@@ -2583,9 +2343,6 @@ class DelayMZI(Delay):
         requires_grad: Whether the parameters are ``nn.Parameter`` or ``buffer``.
             Default: ``False`` (which means ``buffer``)
         loop_gates: The list of gates added to the delay loop. Default: ``None``
-        noise: Whether to introduce Gaussian noise. Default: ``False``
-        mu: The mean of Gaussian noise. Default: 0
-        sigma: The standard deviation of Gaussian noise. Default: 0.1
     """
 
     def __init__(
@@ -2598,21 +2355,8 @@ class DelayMZI(Delay):
         den_mat: bool = False,
         requires_grad: bool = False,
         loop_gates: list | None = None,
-        noise: bool = False,
-        mu: float = 0,
-        sigma: float = 0.1,
     ) -> None:
-        super().__init__(
-            name='DelayMZI',
-            ntau=ntau,
-            nmode=nmode,
-            wires=wires,
-            cutoff=cutoff,
-            den_mat=den_mat,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
-        )
+        super().__init__(name='DelayMZI', ntau=ntau, nmode=nmode, wires=wires, cutoff=cutoff, den_mat=den_mat)
         self.requires_grad = requires_grad
         mzi = MZI(
             inputs=inputs,
@@ -2622,9 +2366,6 @@ class DelayMZI(Delay):
             den_mat=den_mat,
             phi_first=False,
             requires_grad=requires_grad,
-            noise=noise,
-            mu=mu,
-            sigma=sigma,
         )
         self.gates.append(mzi)
         self.npara = 2
@@ -2634,11 +2375,11 @@ class DelayMZI(Delay):
                 self.npara += gate.npara
 
     @property
-    def theta(self):
+    def theta(self) -> torch.Tensor:
         return self.gates[0].theta
 
     @property
-    def phi(self):
+    def phi(self) -> torch.Tensor:
         return self.gates[0].phi
 
     def extra_repr(self) -> str:
@@ -2658,6 +2399,17 @@ class Barrier(Gate):
         if wires is None:
             wires = list(range(nmode))
         super().__init__(name='Barrier', nmode=nmode, wires=wires, cutoff=cutoff)
+        self.register_buffer('_one', torch.ones(()), persistent=False)
+
+    def update_matrix_state(self) -> torch.Tensor:
+        """Update the local transformation matrix acting on Fock state tensors."""
+        nwire = len(self.wires)
+        diagonal = (self._one + 0j).expand(self.cutoff**nwire)
+        return diagonal.diag().reshape((self.cutoff,) * (2 * nwire))
+
+    def get_bargmann(self) -> None:
+        """Return ``None`` because a barrier does not change the state."""
+        return None
 
     def forward(self, x: Any) -> Any:
         """Perform a forward pass."""
