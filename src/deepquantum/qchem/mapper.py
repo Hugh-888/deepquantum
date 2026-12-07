@@ -24,6 +24,25 @@ def _is_strict_int(value: Any) -> bool:
     return isinstance(value, (int, np.integer)) and not isinstance(value, bool)
 
 
+def _is_1d_sequence(value: Any) -> bool:
+    """Return True if ``value`` is a non-string Sequence or a 1D NumPy array."""
+    if isinstance(value, (str, bytes)):
+        return False
+    if isinstance(value, np.ndarray):
+        return value.ndim == 1
+    return isinstance(value, Sequence)
+
+
+def _validate_non_negative_tol(value: Any, name: str) -> float:
+    """Validate that a tolerance parameter is a finite non-negative real number (not bool)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError(f'{name} must be a finite non-negative number.')
+    tol = float(value)
+    if tol < 0 or not math.isfinite(tol):
+        raise ValueError(f'{name} must be a finite non-negative number.')
+    return tol
+
+
 def _normalize_geometry(
     geometry: Sequence[tuple[str, Sequence[float]]],
 ) -> tuple[tuple[str, tuple[float, float, float]], ...]:
@@ -37,7 +56,7 @@ def _normalize_geometry(
         symbol, coords = entry
         if not isinstance(symbol, str) or not symbol.strip():
             raise ValueError('Each atom symbol in geometry must be a non-empty string.')
-        if isinstance(coords, (str, bytes)) or not isinstance(coords, Sequence) or len(coords) != 3:
+        if not _is_1d_sequence(coords) or len(coords) != 3:
             raise ValueError(f'Coordinates for atom {symbol!r} must be a 3-element sequence of real numbers.')
         parsed_coords: list[float] = []
         for coord in coords:
@@ -55,7 +74,7 @@ def _normalize_orbital_indices(indices: Sequence[int] | None, name: str) -> tupl
     """Validate and normalize spatial orbital indices into a duplicate-free tuple."""
     if indices is None:
         return ()
-    if isinstance(indices, (str, bytes)) or not isinstance(indices, Sequence):
+    if not _is_1d_sequence(indices):
         raise ValueError(f'{name} must be a sequence of non-negative integers.')
     normalized: list[int] = []
     seen: set[int] = set()
@@ -163,8 +182,7 @@ def _extract_integrals(
         ``(one_body, two_body, constant)`` where ``one_body`` maps ``(p, q) -> h_pq``,
         ``two_body`` maps ``(p, q, r, s) -> v_pqrs``, and ``constant`` is the scalar offset.
     """
-    if imag_atol < 0 or not math.isfinite(imag_atol):
-        raise ValueError('imag_atol must be a finite non-negative number.')
+    imag_atol = _validate_non_negative_tol(imag_atol, 'imag_atol')
 
     one_body: dict[tuple[int, int], float] = {}
     two_body: dict[tuple[int, int, int, int], float] = {}
@@ -224,8 +242,7 @@ def _compute_hamiltonian_matrix(
         raise ValueError('The number of active electrons n must be a non-negative integer.')
     if not _is_strict_int(m) or m < n:
         raise ValueError('The number of active spin orbitals m must be an integer >= n.')
-    if atol < 0 or not math.isfinite(atol):
-        raise ValueError('atol must be a finite non-negative number.')
+    atol = _validate_non_negative_tol(atol, 'atol')
 
     basis = list(combinations(range(m), n))
     basis_to_idx = {state: idx for idx, state in enumerate(basis)}
@@ -279,8 +296,7 @@ def _get_dms_mapping(
     atol: float = 0.0,
 ) -> tuple[list[tuple[float, tuple[int, ...], tuple[int, ...]]], dict[int, list[Any]]]:
     """Convert a fermionic subspace Hamiltonian matrix to sparse DMS bosonic Fock transitions."""
-    if atol < 0 or not math.isfinite(atol):
-        raise ValueError('atol must be a finite non-negative number.')
+    atol = _validate_non_negative_tol(atol, 'atol')
     f_basis = list(combinations(range(m), n))
     dim = len(f_basis)
     if h_f.shape != (dim, dim):
@@ -352,8 +368,21 @@ class FermionToBosonConfig:
         n_active_electrons = n_electrons - 2 * len(occupied)
         if n_active_electrons < 0:
             raise ValueError('The number of active electrons must be non-negative.')
-        if active is not None and 2 * len(active) < n_active_electrons:
-            raise ValueError('The number of active spin orbitals must be at least the number of active electrons.')
+        if n_active_electrons < unpaired:
+            raise ValueError(
+                f'Active space has {n_active_electrons} electron(s) after freezing {len(occupied)} '
+                f'core orbital(s), which cannot accommodate {unpaired} unpaired electron(s) for '
+                f'multiplicity={multiplicity}.'
+            )
+        if active is not None:
+            if 2 * len(active) < n_active_electrons:
+                raise ValueError('The number of active spin orbitals must be at least the number of active electrons.')
+            n_alpha = (n_active_electrons + unpaired) // 2
+            if len(active) < n_alpha:
+                raise ValueError(
+                    f'Active space has {len(active)} spatial orbital(s), which cannot hold {n_alpha} '
+                    f'majority-spin electron(s) for n_active={n_active_electrons} and multiplicity={multiplicity}.'
+                )
 
         object.__setattr__(self, 'geometry', geometry)
         object.__setattr__(self, 'basis', self.basis.strip())
@@ -480,7 +509,9 @@ class FermionToBosonMapper:
         Runs SCF and FCI with PySCF via OpenFermion, extracts the normal-ordered molecular
         Hamiltonian in the configured active space, and assembles the real-valued subspace matrix.
         The scalar constant energy offset (nuclear repulsion plus frozen-core energy) is stored
-        on ``self.constant`` and is **not** added to the diagonal of the returned matrix.
+        on ``self.constant`` and is **not** added to the diagonal of the returned matrix. When
+        ``active_indices`` was omitted (``None``), ``self.active_indices`` and ``self.m`` are
+        populated on the instance while ``self.config`` remains immutable.
 
         Args:
             atol: Magnitude threshold below which extracted one- and two-body integrals are
@@ -490,8 +521,7 @@ class FermionToBosonMapper:
             Real symmetric NumPy array of shape ``(C(m, n), C(m, n))`` representing the active-space
             fermionic Hamiltonian without the constant offset.
         """
-        if atol < 0 or not math.isfinite(atol):
-            raise ValueError('atol must be a finite non-negative number.')
+        atol = _validate_non_negative_tol(atol, 'atol')
 
         try:
             from openfermion import get_fermion_operator
@@ -535,6 +565,12 @@ class FermionToBosonMapper:
         m = 2 * len(active_indices)
         if m < self.n:
             raise ValueError('The number of active spin orbitals must be at least the number of active electrons.')
+        n_alpha = (self.n + self.multiplicity - 1) // 2
+        if len(active_indices) < n_alpha:
+            raise ValueError(
+                f'Active space has {len(active_indices)} spatial orbital(s), which cannot hold {n_alpha} '
+                f'majority-spin electron(s) for n_active={self.n} and multiplicity={self.multiplicity}.'
+            )
 
         hamiltonian = molecule.get_molecular_hamiltonian(
             occupied_indices=list(self.occupied_indices) if self.occupied_indices else None,

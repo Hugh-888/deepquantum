@@ -70,6 +70,18 @@ def test_config_and_mapper_initialization_validation():
     assert mapper_from_cfg.n == 2
     assert mapper_from_cfg.m == 4
 
+    # 1D NumPy arrays are accepted for coordinates and orbital indices.
+    mapper_np = FermionToBosonMapper(
+        geometry=[('H', np.array([0.0, 0.0, 0.0])), ('H', np.array([0.0, 0.0, 0.74]))],
+        basis='sto-3g',
+        multiplicity=1,
+        charge=0,
+        n_electrons=2,
+        occupied_indices=np.array([], dtype=int),
+        active_indices=np.array([0, 1]),
+    )
+    assert mapper_np.config == mapper.config
+
     # Omitting active_indices defers active-space size until construct_h_fermion().
     mapper_full = FermionToBosonMapper(H2_GEOM, 'sto-3g', 1, 0, 2)
     assert mapper_full.occupied_indices == ()
@@ -111,6 +123,15 @@ def test_config_and_mapper_initialization_validation():
         ({'occupied_indices': [0, 1], 'active_indices': [2, 3]}, 'active electrons must be non-negative'),
         ({'occupied_indices': [], 'active_indices': []}, 'at least the number of active electrons'),
         ({'occupied_indices': 123}, 'sequence of non-negative integers'),
+        ({'occupied_indices': np.zeros((1, 1), dtype=int)}, 'sequence of non-negative integers'),
+        (
+            {'n_electrons': 4, 'multiplicity': 3, 'occupied_indices': [0, 1], 'active_indices': [2, 3]},
+            'unpaired electron',
+        ),
+        (
+            {'n_electrons': 2, 'multiplicity': 3, 'occupied_indices': [], 'active_indices': [0]},
+            'majority-spin electron',
+        ),
     ],
 )
 def test_config_rejects_invalid_inputs(kwargs, match):
@@ -160,6 +181,8 @@ def test_fermion_ladder_helpers_and_dms_bijection():
     assert len(fock_filtered) == 2
     with pytest.raises(ValueError, match='Expected h_f with shape'):
         _get_dms_mapping(h2, n=2, m=4)
+    with pytest.raises(ValueError, match='atol must be a finite non-negative number'):
+        _get_dms_mapping(h2, n=1, m=2, atol=True)  # type: ignore[arg-type]
 
 
 def test_extract_integrals_and_matrix_boundaries_with_openfermion():
