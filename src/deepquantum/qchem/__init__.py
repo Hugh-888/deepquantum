@@ -1,3 +1,4 @@
 """Quantum Chemistry Module"""
 
-from .mapper import FermionToBosonMapper
+from . import mapper
+from .mapper import FermionToBosonConfig, FermionToBosonMapper
