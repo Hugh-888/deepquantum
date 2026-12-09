@@ -391,6 +391,25 @@ def test_batched_unitarity_check_per_matrix(dtype):
     assert len(messages) == 1 and '(batch indices 63)' in messages[0]
 
 
+@pytest.mark.parametrize('method', ['cssr', 'cssl', 'rssr', 'rssl'])
+def test_decomposition_autograd_keeps_few_full_matrices(method):
+    # Each elimination step updates two rows or columns. Autograd may keep one full matrix per anti-diagonal,
+    # but not one per MZI, which would grow as O(batch * N^4).
+    n = 12
+    u = torch.tensor(unitary_group.rvs(n, random_state=12), dtype=torch.cdouble).repeat(2, 1, 1).requires_grad_()
+    full_bytes = u.numel() * u.element_size()
+    storages = {}
+
+    def pack(t):
+        storage = t.untyped_storage()
+        storages[storage.data_ptr()] = storage.nbytes()
+        return t
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+        dq.UnitaryDecomposer(u, method).decomp()
+    assert sum(nbytes >= full_bytes for nbytes in storages.values()) <= n
+
+
 def _rotation_3x3(theta):
     c, s = torch.cos(theta), torch.sin(theta)
     z, o = torch.zeros_like(c), torch.ones_like(c)

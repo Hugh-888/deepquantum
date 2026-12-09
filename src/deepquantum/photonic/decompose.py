@@ -136,19 +136,11 @@ def _apply_right_r_np(
     unitary[:, c1] = col0 * m01 + col1 * m11
 
 
-def _apply_left_r_torch(
-    unitary: torch.Tensor,
-    r0: int,
-    r1: int,
-    phi: torch.Tensor,
-    theta: torch.Tensor,
-    method: str,
-    *,
-    inverse: bool = False,
-    transpose: bool = False,
-) -> torch.Tensor:
-    """Out-of-place left multiplication ``T @ unitary`` on rows ``(r0, r1)``, ``T = T_r^{(-1)}[^T]``."""
-    factor = _calc_factor_inverse_torch(method, phi, theta, unitary.dtype)
+def _mzi_block_torch(
+    phi: torch.Tensor, theta: torch.Tensor, method: str, dtype: torch.dtype, *, inverse: bool, transpose: bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return the 2x2 block ``(m00, m01, m10, m11)`` of ``T = T_r^{(-1)}[^T]`` on its mode pair."""
+    factor = _calc_factor_inverse_torch(method, phi, theta, dtype)
     if not inverse:
         factor = factor.conj()
     c = torch.cos(theta / 2)
@@ -163,51 +155,29 @@ def _apply_left_r_torch(
         m10, m11 = factor * ep * c, -factor * s
     if transpose:  # T_l = T_r^T
         m01, m10 = m10, m01
-    row0 = unitary[:, r0, :]
-    row1 = unitary[:, r1, :]
-    new_row0 = m00.unsqueeze(-1) * row0 + m01.unsqueeze(-1) * row1
-    new_row1 = m10.unsqueeze(-1) * row0 + m11.unsqueeze(-1) * row1
-    out = unitary.clone()
-    out[:, r0, :] = new_row0
-    out[:, r1, :] = new_row1
-    return out
+    return m00, m01, m10, m11
 
 
-def _apply_right_r_torch(
-    unitary: torch.Tensor,
-    c0: int,
-    c1: int,
-    phi: torch.Tensor,
-    theta: torch.Tensor,
-    method: str,
-    *,
-    inverse: bool = False,
-    transpose: bool = False,
-) -> torch.Tensor:
-    """Out-of-place right multiplication ``unitary @ T`` on columns ``(c0, c1)``, ``T = T_r^{(-1)}[^T]``."""
-    factor = _calc_factor_inverse_torch(method, phi, theta, unitary.dtype)
-    if not inverse:
-        factor = factor.conj()
-    c = torch.cos(theta / 2)
-    s = torch.sin(theta / 2)
-    if inverse:
-        ep = torch.exp(-1j * phi)
-        m00, m01 = factor * ep * s, factor * ep * c
-        m10, m11 = factor * c, -factor * s
-    else:
-        ep = torch.exp(1j * phi)
-        m00, m01 = factor * ep * s, factor * c
-        m10, m11 = factor * ep * c, -factor * s
-    if transpose:  # T_l = T_r^T
-        m01, m10 = m10, m01
-    col0 = unitary[:, :, c0]
-    col1 = unitary[:, :, c1]
-    new_col0 = col0 * m00.unsqueeze(-1) + col1 * m10.unsqueeze(-1)
-    new_col1 = col0 * m01.unsqueeze(-1) + col1 * m11.unsqueeze(-1)
-    out = unitary.clone()
-    out[:, :, c0] = new_col0
-    out[:, :, c1] = new_col1
-    return out
+def _rotate_rows_torch(
+    row0: torch.Tensor, row1: torch.Tensor, block: tuple[torch.Tensor, ...]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return rows ``(r0, r1)`` of ``T @ unitary`` from rows ``(r0, r1)`` of ``unitary``, each of shape (batch, N)."""
+    m00, m01, m10, m11 = block
+    return (
+        m00.unsqueeze(-1) * row0 + m01.unsqueeze(-1) * row1,
+        m10.unsqueeze(-1) * row0 + m11.unsqueeze(-1) * row1,
+    )
+
+
+def _rotate_cols_torch(
+    col0: torch.Tensor, col1: torch.Tensor, block: tuple[torch.Tensor, ...]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return columns ``(c0, c1)`` of ``unitary @ T`` from columns ``(c0, c1)`` of ``unitary``, each (batch, N)."""
+    m00, m01, m10, m11 = block
+    return (
+        col0 * m00.unsqueeze(-1) + col1 * m10.unsqueeze(-1),
+        col0 * m01.unsqueeze(-1) + col1 * m11.unsqueeze(-1),
+    )
 
 
 def _ratio_phase(a: Any, b: Any) -> Any:
@@ -462,24 +432,31 @@ class UnitaryDecomposer:
         return info, work
 
     def _decomp_r_torch(self, unitary: torch.Tensor, method: str, mode: str) -> tuple[dict[str, Any], torch.Tensor]:
-        """Decompose a batched PyTorch unitary using the Reck structure (``mode='r'`` or ``'l'``)."""
+        """Decompose a batched PyTorch unitary using the Reck structure (``mode='r'`` or ``'l'``).
+
+        Every step mixes two columns, so the columns are kept in a list and each step replaces two of them,
+        which costs O(batch * N) instead of copying the whole matrix.
+        """
         work = unitary.mT if mode == 'l' else unitary
         n_dim = work.shape[-1]
         info: dict[str, Any] = {'N': n_dim, 'method': method, 'MZI_list': []}
         period_theta, period_phi = _get_periods(method)
         track = unitary.requires_grad and torch.is_grad_enabled()
         singular = None
+        cols = list(work.unbind(-1))
         for i in range(n_dim):
             ii = n_dim - 1 - i
             for jj in range(ii)[::-1]:
-                a = work[:, ii, ii]
-                b = work[:, ii, jj]
+                a = cols[ii][:, ii]
+                b = cols[jj][:, ii]
                 if track:
                     singular = _track_singular_pair(singular, a, b)
                 theta = 2 * torch.atan2(a.abs(), b.abs())
                 phi = -torch.angle(-_ratio_phase(a, b))
-                work = _apply_right_r_torch(work, jj, ii, phi, theta, method, inverse=True)
+                block = _mzi_block_torch(phi, theta, method, work.dtype, inverse=True, transpose=False)
+                cols[jj], cols[ii] = _rotate_cols_torch(cols[jj], cols[ii], block)
                 info['MZI_list'].append([jj, ii, _period_cut(phi, period_phi), _period_cut(theta, period_theta)])
+        work = torch.stack(cols, dim=-1)
         info['phase_angle'] = _period_cut(torch.angle(torch.diagonal(work, dim1=-2, dim2=-1)), 2 * torch.pi)
         _warn_singular_gradient(singular)
         return info, work
@@ -487,7 +464,9 @@ class UnitaryDecomposer:
     def _decomp_c_torch(self, unitary: torch.Tensor, method: str, mode: str) -> tuple[dict[str, Any], torch.Tensor]:
         """Decompose a batched PyTorch unitary using the Clements structure (``mode='r'`` or ``'l'``).
 
-        Same elimination order as :meth:`_decomp_c_np`.
+        Same elimination order as :meth:`_decomp_c_np`. Each anti-diagonal only mixes rows (odd) or only
+        columns (even), so the matrix is split into rows or columns once per anti-diagonal and each step
+        replaces two of them. A step costs O(batch * N) and autograd keeps one full matrix per anti-diagonal.
         """
         left_mode = mode == 'l'
         work = unitary
@@ -498,37 +477,39 @@ class UnitaryDecomposer:
         singular = None
         for i in range(n_dim - 1):
             if i % 2:
+                rows = list(work.unbind(-2))
                 for j in range(i + 1):
                     jj = j
                     ii = n_dim - 1 - i + j
-                    a = work[:, ii - 1, jj]
-                    b = work[:, ii, jj]
+                    a = rows[ii - 1][:, jj]
+                    b = rows[ii][:, jj]
                     if track:
                         singular = _track_singular_pair(singular, a, b)
                     theta = 2 * torch.atan2(a.abs(), b.abs())
                     phase = torch.angle(_ratio_phase(a, b))
                     phi = phase if left_mode else -phase
                     # T_r @ U for mode 'r', T_l^{-1} @ U for mode 'l'
-                    work = _apply_left_r_torch(
-                        work, ii - 1, ii, phi, theta, method, inverse=left_mode, transpose=left_mode
-                    )
+                    block = _mzi_block_torch(phi, theta, method, work.dtype, inverse=left_mode, transpose=left_mode)
+                    rows[ii - 1], rows[ii] = _rotate_rows_torch(rows[ii - 1], rows[ii], block)
                     info['left'].append([ii - 1, ii, phi, theta])
+                work = torch.stack(rows, dim=-2)
             else:
+                cols = list(work.unbind(-1))
                 for j in range(i + 1)[::-1]:
                     jj = j
                     ii = n_dim - 1 - i + j
-                    a = work[:, ii, jj + 1]
-                    b = work[:, ii, jj]
+                    a = cols[jj + 1][:, ii]
+                    b = cols[jj][:, ii]
                     if track:
                         singular = _track_singular_pair(singular, a, b)
                     theta = 2 * torch.atan2(a.abs(), b.abs())
                     phase = torch.angle(-_ratio_phase(a, b))
                     phi = phase if left_mode else -phase
                     # U @ T_r^{-1} for mode 'r', U @ T_l for mode 'l'
-                    work = _apply_right_r_torch(
-                        work, jj, jj + 1, phi, theta, method, inverse=not left_mode, transpose=left_mode
-                    )
+                    block = _mzi_block_torch(phi, theta, method, work.dtype, inverse=not left_mode, transpose=left_mode)
+                    cols[jj], cols[jj + 1] = _rotate_cols_torch(cols[jj], cols[jj + 1], block)
                     info['right'].append([jj, jj + 1, phi, theta])
+                work = torch.stack(cols, dim=-1)
         _warn_singular_gradient(singular)
         phase_angle = torch.angle(torch.diagonal(work, dim1=-2, dim2=-1))
         info['phase_angle_ori'] = phase_angle
