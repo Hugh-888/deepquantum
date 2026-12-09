@@ -1082,6 +1082,30 @@ def _zero_dir_finalize(val_pos: torch.Tensor, dw: torch.Tensor, *dargs: torch.Te
     return torch.where(dw_pos, val_pos, torch.where(zero_t, torch.zeros_like(val_pos), nan))
 
 
+def _zero_weight_centered_second(
+    second: torch.Tensor, weight: torch.Tensor, raw: torch.Tensor, first: torch.Tensor
+) -> torch.Tensor:
+    r"""Apply :class:`_ZeroWeightCentered` to an unnormalized 2nd-order centered moment.
+
+    ``raw`` and ``first`` are the unnormalized raw second moments :math:`R = \operatorname{Tr}(\rho\,\hat n_i\hat n_j)`
+    and first moments :math:`F = \operatorname{Tr}(\rho\,\hat n_i)` of shapes ``(batch, K, K)`` and ``(batch, K)``,
+    computed from the full state so that their tangents include every change of the state, not only of its
+    weight :math:`W`. A physical state has :math:`\rho = 0` at zero weight, so :math:`R`, :math:`F` and
+    :math:`W` all vanish there and the centered moment :math:`R - F F^T / W` has the right derivative
+    :math:`dR - dF\,dF^T / dW` along a direction with :math:`dW > 0`.
+    """
+    zero_mask = weight == 0
+    if not bool(zero_mask.any()):
+        return second
+
+    def jvp_fn(dw: torch.Tensor, draw: torch.Tensor, dfirst: torch.Tensor) -> torch.Tensor:
+        safe_dw = torch.where(dw <= 0, torch.ones_like(dw), dw)
+        val_pos = draw - dfirst.unsqueeze(-1) * (dfirst / safe_dw[:, None]).unsqueeze(-2)
+        return _zero_dir_finalize(val_pos, dw, draw, dfirst)
+
+    return _ZeroWeightCentered.apply(second, zero_mask, jvp_fn, weight, raw, first)
+
+
 def _scale_by_int(tensor: torch.Tensor, coef: int) -> torch.Tensor:
     """Multiply a floating tensor by an arbitrary-precision integer without int64 or 0*inf overflow."""
     if coef == 0:
@@ -1528,20 +1552,10 @@ def photon_number_moments_bosonic(
             mean_norm = first / denom[:, None]
             diff = first_c - mean_norm[:, None, :]
             second = ((cov_c + diff.unsqueeze(-1) * diff.unsqueeze(-2)) * weight[..., None, None]).sum(1).real
-            zero_mask = total_weight == 0
-            if not normalize and bool(zero_mask.any()):
-
-                def jvp_bosonic_2nd(dw: torch.Tensor, dweight: torch.Tensor) -> torch.Tensor:
-                    dfirst = (first_c * dweight[..., None]).sum(1).real
-                    safe_dw = torch.where(dw <= 0, torch.ones_like(dw), dw)
-                    dmean = dfirst / safe_dw[:, None]
-                    ddiff = first_c - dmean[:, None, :]
-                    val_pos = (
-                        ((cov_c + ddiff.unsqueeze(-1) * ddiff.unsqueeze(-2)) * dweight[..., None, None]).sum(1).real
-                    )
-                    return _zero_dir_finalize(val_pos, dw, dweight)
-
-                second = _ZeroWeightCentered.apply(second, zero_mask, jvp_bosonic_2nd, total_weight, weight)
+            if not normalize and bool((total_weight == 0).any()):
+                raw_c = cov_c + first_c.unsqueeze(-1) * first_c.unsqueeze(-2)
+                raw = (raw_c * weight[..., None, None]).sum(1).real
+                second = _zero_weight_centered_second(second, total_weight, raw, first)
         else:
             raw_c = g2_c + first_c.diag_embed()
             second = (raw_c * weight[..., None, None]).sum(1).real

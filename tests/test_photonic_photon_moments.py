@@ -632,6 +632,46 @@ def test_zero_weight_jvp_with_explicit_powers():
         torch.testing.assert_close(tangent, torch.tensor(0.25), msg=fn.__name__)
 
 
+def _cancelling_components(t, shift):
+    # Component 0 changes its covariance (and its mean when shift != 0) with t; component 1 is the
+    # vacuum. The weights 1 and t - 1 cancel at t = 0, where both components are the vacuum.
+    scale = dqp.hbar / (4 * dqp.kappa**2)
+    eye = torch.eye(2, dtype=torch.float64)
+    cov = torch.stack([(1 + t) * scale * eye, scale * eye])
+    mean = torch.stack([torch.stack([shift * t * scale**0.5, 0 * t]), torch.zeros(2, dtype=torch.float64)])
+    weight = torch.stack([torch.ones_like(t), t - 1])
+    return cov, mean.unsqueeze(-1), weight
+
+
+@pytest.mark.parametrize('shift', [0.0, 1.5])
+def test_zero_weight_jvp_includes_component_changes(shift):
+    from deepquantum.photonic.bargmann import BargmannPolyExp, gaussian_to_bargmann
+
+    def bosonic(t):
+        cov, mean, weight = _cancelling_components(t, shift)
+        cir = dq.QumodeCircuit(1, 'vac', backend='bosonic')
+        cir(state=[cov[None], mean[None].to(torch.complex128), weight[None].to(torch.complex128)])
+        return cir.photon_number_moments(normalize=False)[0].sum()
+
+    def bargmann(t):
+        cov, mean, weight = _cancelling_components(t, shift)
+        mat_a, vec_b, coeff_c = gaussian_to_bargmann(cov, mean, den_mat=True)
+        coeff = coeff_c.to(mat_a.dtype) * weight.to(mat_a.dtype)
+        polyexp = BargmannPolyExp._from_tensors(mat_a[None], vec_b[None], coeff[None])
+        return dq.BargmannState(polyexp, nmode=1, den_mat=True).photon_number_moments(normalize=False)[0].sum()
+
+    for fn in (bosonic, bargmann):
+        zero = torch.tensor(0.0, dtype=torch.float64)
+        _, tangent = torch.func.jvp(fn, (zero,), (torch.ones_like(zero),))
+        # Richardson extrapolation of the right difference quotient cancels its O(h) error.
+        h = torch.tensor(1e-3, dtype=torch.float64)
+        reference = 2 * fn(h) / h - fn(2 * h) / (2 * h)
+        torch.testing.assert_close(tangent, reference, atol=1e-5, rtol=1e-5, msg=fn.__name__)
+        if shift == 0.0:
+            # Weighted variance t / 4 + t**2 / 2 from the review.
+            torch.testing.assert_close(tangent, torch.tensor(0.25, dtype=torch.float64), msg=fn.__name__)
+
+
 def test_single_gaussian_zero_weight_derivatives_are_linear():
     # A coherent state with |alpha|^2 = 1 scaled by the weight t has unnormalized variance t.
     def bargmann(t):

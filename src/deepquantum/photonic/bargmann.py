@@ -18,13 +18,12 @@ from torch.nn import functional
 import deepquantum.photonic as dqp
 
 from .qmath import (
-    _ZeroWeightCentered,
     _combine_factorial_moments,
     _gaussian_cumulant_photon_moments,
     _ladder_photon_number_moments_2nd,
     _required_factorial_orders,
     _wick_moments,
-    _zero_dir_finalize,
+    _zero_weight_centered_second,
     fock_combinations,
     quadrature_to_ladder,
 )
@@ -841,20 +840,9 @@ def _photon_number_moments(
                 mean_norm = first / denom[:, None]
                 diff = first_c - mean_norm[:, None, :]
                 second = ((cov_c + diff.unsqueeze(-1) * diff.unsqueeze(-2)) * coeff[..., None, None]).sum(1).real
-                zero_mask = weight_real == 0
-                if not normalize and bool(zero_mask.any()):
-
-                    def jvp_bargmann_gauss_2nd(dw: torch.Tensor, dcoeff: torch.Tensor) -> torch.Tensor:
-                        dfirst = (first_c * dcoeff[..., None]).sum(1).real
-                        safe_dw = torch.where(dw <= 0, torch.ones_like(dw), dw)
-                        dmean = dfirst / safe_dw[:, None]
-                        ddiff = first_c - dmean[:, None, :]
-                        val_pos = (
-                            ((cov_c + ddiff.unsqueeze(-1) * ddiff.unsqueeze(-2)) * dcoeff[..., None, None]).sum(1).real
-                        )
-                        return _zero_dir_finalize(val_pos, dw, dcoeff)
-
-                    second = _ZeroWeightCentered.apply(second, zero_mask, jvp_bargmann_gauss_2nd, weight_real, coeff)
+                if not normalize and bool((weight_real == 0).any()):
+                    raw = ((g2_c + first_c.diag_embed()) * coeff[..., None, None]).sum(1).real
+                    second = _zero_weight_centered_second(second, weight_real, raw, first)
             else:
                 raw_c = g2_c + first_c.diag_embed()
                 second = (raw_c * coeff[..., None, None]).sum(1).real
@@ -887,17 +875,8 @@ def _photon_number_moments(
         elif centered:
             denom = torch.where(weight_real == 0, torch.ones_like(weight_real), weight_real)
             second = (g2 - first.unsqueeze(-1) * (first / denom[:, None]).unsqueeze(-2)) + first.diag_embed()
-            zero_mask = weight_real == 0
-            if not normalize and bool(zero_mask.any()):
-
-                def jvp_bargmann_naux_2nd(dw: torch.Tensor, dg2: torch.Tensor, dfirst: torch.Tensor) -> torch.Tensor:
-                    safe_dw = torch.where(dw <= 0, torch.ones_like(dw), dw)
-                    val_pos = (
-                        dg2 - dfirst.unsqueeze(-1) * (dfirst / safe_dw[:, None]).unsqueeze(-2)
-                    ) + dfirst.diag_embed()
-                    return _zero_dir_finalize(val_pos, dw, dg2, dfirst)
-
-                second = _ZeroWeightCentered.apply(second, zero_mask, jvp_bargmann_naux_2nd, weight_real, g2, first)
+            if not normalize and bool((weight_real == 0).any()):
+                second = _zero_weight_centered_second(second, weight_real, g2 + first.diag_embed(), first)
         else:
             second = g2 + first.diag_embed()
         if normalize:
