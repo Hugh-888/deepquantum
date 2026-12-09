@@ -260,6 +260,111 @@ def test_autograd_through_decomposer_and_clements(method, phi_first):
     torch.testing.assert_close(theta.grad, -torch.cos(theta.detach()), atol=1e-10, rtol=1e-10)
 
 
+def _reference_unitary_4():
+    # Deterministic 4x4 unitary that does not depend on a random number generator.
+    import scipy.linalg
+
+    j, k = np.meshgrid(np.arange(4), np.arange(4), indexing='ij')
+    a = np.cos(1.3 * j + 0.7 * k) + 1j * np.sin(0.4 * j - 1.1 * k)
+    return scipy.linalg.expm(1j * (a + a.conj().T) / 2)
+
+
+# MZI_list and phase_angle of _reference_unitary_4() computed with the decomposition on main, covering the
+# Clements mesh of left-ordered methods ('cssl', 'cddl') and the phase branch of 'ds'/'dd' methods.
+_MAIN_REFERENCE = {
+    'cssr': (
+        [
+            (0, 1, 3.726063098061, 1.694376800844),
+            (2, 3, 5.768130063399, 1.76241549758),
+            (1, 2, 3.979026729717, 0.491415034475),
+            (0, 1, 5.454906396659, 0.660815402351),
+            (2, 3, 1.596967384672, 1.414165694121),
+            (1, 2, 2.388803730413, 2.070734591322),
+        ],
+        [0.369497343743, 3.155967373562, 1.670312139262, 2.385894392135],
+    ),
+    'cssl': (
+        [
+            (1, 2, 1.4856552343, 2.070734591322),
+            (2, 3, 5.567603054306, 1.414165694121),
+            (0, 1, 2.593566781248, 0.660815402351),
+            (1, 2, 0.076254092867, 0.491415034475),
+            (2, 3, 1.596967384672, 1.76241549758),
+            (0, 1, 1.552133759809, 1.694376800844),
+        ],
+        [5.404766297406, 1.678703199345, 1.870839148355, 2.385894392135],
+    ),
+    'cdsr': (
+        [
+            (0, 1, 10.00924840524, 1.694376800844),
+            (2, 3, 12.051315370579, 1.76241549758),
+            (1, 2, 2.92397389868, 0.491415034475),
+            (0, 1, 2.692159099044, 0.660815402351),
+            (2, 3, 3.30466185125, 1.414165694121),
+            (1, 2, 9.696756982182, 2.070734591322),
+        ],
+        [4.377359187918, 5.73962175272, 4.25396651842, 5.36898829172],
+    ),
+    'cddl': (
+        [
+            (1, 2, 1.4856552343, 2.070734591322),
+            (2, 3, 0.027245364277, 1.414165694121),
+            (0, 1, 1.850739164098, 0.660815402351),
+            (1, 2, 1.730828609928, 0.491415034475),
+            (2, 3, 2.462381689636, 1.76241549758),
+            (0, 1, 8.624479279085, 1.694376800844),
+        ],
+        [4.312857616871, 0.586794518811, 3.115652675311, 3.630707919092],
+    ),
+    'rddl': (
+        [
+            (2, 3, 11.346913110198, 1.773216792434),
+            (1, 3, 2.438917223912, 2.720828542198),
+            (0, 3, 1.009355231606, 1.894958138519),
+            (1, 2, 12.402864811451, 0.634231862736),
+            (0, 2, 1.602518626344, 1.023844815536),
+            (0, 1, 0.2954209691, 2.74789049159),
+        ],
+        [5.001120852348, 0.310364987986, 0.117222987958, 3.516256279473],
+    ),
+}
+
+
+@pytest.mark.parametrize('method', sorted(_MAIN_REFERENCE))
+@pytest.mark.parametrize('backend', ['numpy', 'torch', 'torch_batched'])
+def test_decomposition_matches_main(method, backend):
+    u = _reference_unitary_4()
+    if backend == 'torch':
+        u = torch.tensor(u)
+    elif backend == 'torch_batched':
+        u = torch.tensor(u).repeat(2, 1, 1)
+    info = dq.UnitaryDecomposer(u, method).decomp()[0]
+    mzi_ref, phase_ref = _MAIN_REFERENCE[method]
+    for entry, ref in zip(info['MZI_list'], mzi_ref, strict=True):
+        assert (int(entry[0]), int(entry[1])) == ref[:2]
+        angles = torch.as_tensor(np.array([np.asarray(entry[2]), np.asarray(entry[3])], dtype=float).T)
+        torch.testing.assert_close(
+            angles, torch.tensor(ref[2:], dtype=torch.float64).expand_as(angles), atol=1e-9, rtol=0
+        )
+    phase = torch.as_tensor(np.asarray(info['phase_angle'], dtype=float)).reshape(-1, 4)
+    torch.testing.assert_close(phase, torch.tensor(phase_ref, dtype=torch.float64).expand_as(phase), atol=1e-9, rtol=0)
+
+
+@pytest.mark.parametrize('nmode', [2, 3, 4, 5, 6])
+def test_clements_phi_first_false_keeps_main_layout(nmode):
+    # Layers alternate (0, 1), (2, 3), ... and (1, 2), (3, 4), ..., starting with the first kind for any nmode.
+    cir = dq.Clements(nmode, [1] + [0] * (nmode - 1), cutoff=2, phi_first=False)
+    expected = [(w,) for w in range(nmode)]
+    for layer in range(nmode):
+        expected += [(w, w + 1) for w in range(layer % 2, nmode - 1, 2)]
+    assert [tuple(op.wires) for op in cir.operators] == expected
+    if nmode == 4:
+        # Review example: the first MZI angle after the phase shifters routes the photon to wire 2.
+        data = torch.zeros(16)
+        data[4] = torch.pi
+        torch.testing.assert_close(cir(data=data)[:, 0].abs().square(), torch.tensor([0.0, 0.0, 1.0, 0.0]))
+
+
 def _rotation_3x3(theta):
     c, s = torch.cos(theta), torch.sin(theta)
     z, o = torch.zeros_like(c), torch.ones_like(c)

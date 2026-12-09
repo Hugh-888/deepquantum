@@ -71,9 +71,17 @@ def _calc_factor_inverse_torch(method: str, phi: torch.Tensor, theta: torch.Tens
 
 
 def _apply_left_r_np(
-    unitary: np.ndarray, r0: int, r1: int, phi: float, theta: float, method: str, *, inverse: bool = False
+    unitary: np.ndarray,
+    r0: int,
+    r1: int,
+    phi: float,
+    theta: float,
+    method: str,
+    *,
+    inverse: bool = False,
+    transpose: bool = False,
 ) -> None:
-    """In-place left multiplication ``unitary <- T_r(or T_r^{-1}) @ unitary`` on rows ``(r0, r1)``."""
+    """In-place left multiplication ``unitary <- T @ unitary`` on rows ``(r0, r1)``, ``T = T_r^{(-1)}[^T]``."""
     factor = _calc_factor_inverse_np(method, phi, theta)
     if not inverse:
         factor = factor.conjugate()
@@ -87,6 +95,8 @@ def _apply_left_r_np(
         ep = np.exp(1j * phi)
         m00, m01 = factor * ep * s, factor * c
         m10, m11 = factor * ep * c, -factor * s
+    if transpose:  # T_l = T_r^T
+        m01, m10 = m10, m01
     row0 = unitary[r0].copy()
     row1 = unitary[r1].copy()
     unitary[r0] = m00 * row0 + m01 * row1
@@ -94,9 +104,17 @@ def _apply_left_r_np(
 
 
 def _apply_right_r_np(
-    unitary: np.ndarray, c0: int, c1: int, phi: float, theta: float, method: str, *, inverse: bool = False
+    unitary: np.ndarray,
+    c0: int,
+    c1: int,
+    phi: float,
+    theta: float,
+    method: str,
+    *,
+    inverse: bool = False,
+    transpose: bool = False,
 ) -> None:
-    """In-place right multiplication ``unitary <- unitary @ T_r(or T_r^{-1})`` on columns ``(c0, c1)``."""
+    """In-place right multiplication ``unitary <- unitary @ T`` on columns ``(c0, c1)``, ``T = T_r^{(-1)}[^T]``."""
     factor = _calc_factor_inverse_np(method, phi, theta)
     if not inverse:
         factor = factor.conjugate()
@@ -110,6 +128,8 @@ def _apply_right_r_np(
         ep = np.exp(1j * phi)
         m00, m01 = factor * ep * s, factor * c
         m10, m11 = factor * ep * c, -factor * s
+    if transpose:  # T_l = T_r^T
+        m01, m10 = m10, m01
     col0 = unitary[:, c0].copy()
     col1 = unitary[:, c1].copy()
     unitary[:, c0] = col0 * m00 + col1 * m10
@@ -125,8 +145,9 @@ def _apply_left_r_torch(
     method: str,
     *,
     inverse: bool = False,
+    transpose: bool = False,
 ) -> torch.Tensor:
-    """Out-of-place left multiplication ``T_r(or T_r^{-1}) @ unitary`` on rows ``(r0, r1)``."""
+    """Out-of-place left multiplication ``T @ unitary`` on rows ``(r0, r1)``, ``T = T_r^{(-1)}[^T]``."""
     factor = _calc_factor_inverse_torch(method, phi, theta, unitary.dtype)
     if not inverse:
         factor = factor.conj()
@@ -140,6 +161,8 @@ def _apply_left_r_torch(
         ep = torch.exp(1j * phi)
         m00, m01 = factor * ep * s, factor * c
         m10, m11 = factor * ep * c, -factor * s
+    if transpose:  # T_l = T_r^T
+        m01, m10 = m10, m01
     row0 = unitary[:, r0, :]
     row1 = unitary[:, r1, :]
     new_row0 = m00.unsqueeze(-1) * row0 + m01.unsqueeze(-1) * row1
@@ -159,8 +182,9 @@ def _apply_right_r_torch(
     method: str,
     *,
     inverse: bool = False,
+    transpose: bool = False,
 ) -> torch.Tensor:
-    """Out-of-place right multiplication ``unitary @ T_r(or T_r^{-1})`` on columns ``(c0, c1)``."""
+    """Out-of-place right multiplication ``unitary @ T`` on columns ``(c0, c1)``, ``T = T_r^{(-1)}[^T]``."""
     factor = _calc_factor_inverse_torch(method, phi, theta, unitary.dtype)
     if not inverse:
         factor = factor.conj()
@@ -174,6 +198,8 @@ def _apply_right_r_torch(
         ep = torch.exp(1j * phi)
         m00, m01 = factor * ep * s, factor * c
         m10, m11 = factor * ep * c, -factor * s
+    if transpose:  # T_l = T_r^T
+        m01, m10 = m10, m01
     col0 = unitary[:, :, c0]
     col1 = unitary[:, :, c1]
     new_col0 = col0 * m00.unsqueeze(-1) + col1 * m10.unsqueeze(-1)
@@ -182,6 +208,17 @@ def _apply_right_r_torch(
     out[:, :, c0] = new_col0
     out[:, :, c1] = new_col1
     return out
+
+
+def _ratio_phase(a: Any, b: Any) -> Any:
+    """Return a complex number with the phase of ``a / b`` (or of ``a`` when ``b == 0``), without dividing.
+
+    MZI phases are principal values of ``angle(+-ratio)`` with ``ratio = a / b``. Keeping that branch matters
+    for methods whose phase period is ``4 * pi``, where ``phi`` and ``phi + 2 * pi`` are different settings.
+    """
+    if isinstance(a, torch.Tensor):
+        return torch.where(b == 0, a, a * b.conj())
+    return a if b == 0 else a * np.conj(b)
 
 
 def _track_singular_pair(singular: torch.Tensor | None, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor | None:
@@ -237,8 +274,9 @@ class UnitaryDecomposer:
 
     For right-ordered methods (ending in ``'r'``), the decomposed parameters satisfy
     ``U = D @ T_r(M_K) @ ... @ T_r(M_1)``. For left-ordered methods (ending in ``'l'``), they
-    satisfy ``U = T_l(M_1) @ ... @ T_l(M_K) @ D``, obtained via the exact transpose identity
-    ``T_l = T_r^T``.
+    satisfy ``U = T_l(M_1) @ ... @ T_l(M_K) @ D`` with ``T_l = T_r^T``. For ``'cssr'`` and ``'cssl'``, the MZIs
+    follow the layers of :class:`~deepquantum.photonic.ansatz.Clements` with ``phi_first=True`` and
+    ``phi_first=False``, respectively.
 
     PyTorch inputs are differentiable where every eliminated pair of entries ``(a, b)`` is nonzero. Each
     MZI takes ``theta = 2 * atan2(|a|, |b|)`` and a phase from ``angle(a)`` and ``angle(b)``, i.e. polar
@@ -354,7 +392,7 @@ class UnitaryDecomposer:
                 a = work[ii, ii]
                 b = work[ii, jj]
                 theta = float(2 * np.arctan2(np.abs(a), np.abs(b)))
-                phi = float(np.angle(b) - np.angle(-a))
+                phi = float(-np.angle(-_ratio_phase(a, b)))
                 _apply_right_r_np(work, jj, ii, phi, theta, method, inverse=True)
                 info['MZI_list'].append(
                     [jj, ii, float(_period_cut(phi, period_phi)), float(_period_cut(theta, period_theta))]
@@ -363,8 +401,14 @@ class UnitaryDecomposer:
         return info, work
 
     def _decomp_c_np(self, unitary: np.ndarray, method: str, mode: str) -> tuple[dict[str, Any], np.ndarray]:
-        """Decompose a NumPy unitary using the Clements structure (``mode='r'`` or ``'l'``)."""
-        work = unitary.T.copy() if mode == 'l' else unitary.copy()
+        """Decompose a NumPy unitary using the Clements structure (``mode='r'`` or ``'l'``).
+
+        Odd anti-diagonals are eliminated from the left (rows) and even ones from the right (columns), with
+        ``T_r`` for ``mode='r'`` and ``T_l = T_r^T`` for ``mode='l'``. The MZIs on the far side of the phase
+        layer are then moved through it, which gives the same mesh as the ``Clements`` circuit for either mode.
+        """
+        left_mode = mode == 'l'
+        work = unitary.copy()
         n_dim = work.shape[0]
         info: dict[str, Any] = {'N': n_dim, 'method': method, 'MZI_list': [], 'right': [], 'left': []}
         period_theta, period_phi = _get_periods(method)
@@ -376,8 +420,10 @@ class UnitaryDecomposer:
                     a = work[ii - 1, jj]
                     b = work[ii, jj]
                     theta = float(2 * np.arctan2(np.abs(a), np.abs(b)))
-                    phi = float(np.angle(b) - np.angle(a))
-                    _apply_left_r_np(work, ii - 1, ii, phi, theta, method, inverse=False)
+                    phase = np.angle(_ratio_phase(a, b))
+                    phi = float(phase if left_mode else -phase)
+                    # T_r @ U for mode 'r', T_l^{-1} @ U for mode 'l'
+                    _apply_left_r_np(work, ii - 1, ii, phi, theta, method, inverse=left_mode, transpose=left_mode)
                     info['left'].append([ii - 1, ii, phi, theta])
             else:
                 for j in range(i + 1)[::-1]:
@@ -386,16 +432,19 @@ class UnitaryDecomposer:
                     a = work[ii, jj + 1]
                     b = work[ii, jj]
                     theta = float(2 * np.arctan2(np.abs(a), np.abs(b)))
-                    phi = float(np.angle(b) - np.angle(-a))
-                    _apply_right_r_np(work, jj, jj + 1, phi, theta, method, inverse=True)
+                    phase = np.angle(-_ratio_phase(a, b))
+                    phi = float(phase if left_mode else -phase)
+                    # U @ T_r^{-1} for mode 'r', U @ T_l for mode 'l'
+                    _apply_right_r_np(work, jj, jj + 1, phi, theta, method, inverse=not left_mode, transpose=left_mode)
                     info['right'].append([jj, jj + 1, phi, theta])
         phase_angle = np.angle(np.diag(work))
         info['phase_angle_ori'] = phase_angle.copy()
-        for entry in info['right']:
+        kept, moved = (info['left'], info['right']) if left_mode else (info['right'], info['left'])
+        for entry in kept:
             entry[2] = float(_period_cut(entry[2], period_phi))
             entry[3] = float(_period_cut(entry[3], period_theta))
             info['MZI_list'].append(entry)
-        for jj, ii, phi, theta in reversed(info['left']):
+        for jj, ii, phi, theta in reversed(moved):
             phi_, theta_, phase_angle[jj], phase_angle[ii] = _clements_diagonal_transform(
                 phi, theta, phase_angle[jj], phase_angle[ii], method
             )
@@ -421,7 +470,7 @@ class UnitaryDecomposer:
                 if track:
                     singular = _track_singular_pair(singular, a, b)
                 theta = 2 * torch.atan2(a.abs(), b.abs())
-                phi = torch.angle(b) - torch.angle(-a)
+                phi = -torch.angle(-_ratio_phase(a, b))
                 work = _apply_right_r_torch(work, jj, ii, phi, theta, method, inverse=True)
                 info['MZI_list'].append([jj, ii, _period_cut(phi, period_phi), _period_cut(theta, period_theta)])
         info['phase_angle'] = _period_cut(torch.angle(torch.diagonal(work, dim1=-2, dim2=-1)), 2 * torch.pi)
@@ -429,8 +478,12 @@ class UnitaryDecomposer:
         return info, work
 
     def _decomp_c_torch(self, unitary: torch.Tensor, method: str, mode: str) -> tuple[dict[str, Any], torch.Tensor]:
-        """Decompose a batched PyTorch unitary using the Clements structure (``mode='r'`` or ``'l'``)."""
-        work = unitary.mT if mode == 'l' else unitary
+        """Decompose a batched PyTorch unitary using the Clements structure (``mode='r'`` or ``'l'``).
+
+        Same elimination order as :meth:`_decomp_c_np`.
+        """
+        left_mode = mode == 'l'
+        work = unitary
         n_dim = work.shape[-1]
         info: dict[str, Any] = {'N': n_dim, 'method': method, 'MZI_list': [], 'right': [], 'left': []}
         period_theta, period_phi = _get_periods(method)
@@ -446,8 +499,12 @@ class UnitaryDecomposer:
                     if track:
                         singular = _track_singular_pair(singular, a, b)
                     theta = 2 * torch.atan2(a.abs(), b.abs())
-                    phi = torch.angle(b) - torch.angle(a)
-                    work = _apply_left_r_torch(work, ii - 1, ii, phi, theta, method, inverse=False)
+                    phase = torch.angle(_ratio_phase(a, b))
+                    phi = phase if left_mode else -phase
+                    # T_r @ U for mode 'r', T_l^{-1} @ U for mode 'l'
+                    work = _apply_left_r_torch(
+                        work, ii - 1, ii, phi, theta, method, inverse=left_mode, transpose=left_mode
+                    )
                     info['left'].append([ii - 1, ii, phi, theta])
             else:
                 for j in range(i + 1)[::-1]:
@@ -458,18 +515,23 @@ class UnitaryDecomposer:
                     if track:
                         singular = _track_singular_pair(singular, a, b)
                     theta = 2 * torch.atan2(a.abs(), b.abs())
-                    phi = torch.angle(b) - torch.angle(-a)
-                    work = _apply_right_r_torch(work, jj, jj + 1, phi, theta, method, inverse=True)
+                    phase = torch.angle(-_ratio_phase(a, b))
+                    phi = phase if left_mode else -phase
+                    # U @ T_r^{-1} for mode 'r', U @ T_l for mode 'l'
+                    work = _apply_right_r_torch(
+                        work, jj, jj + 1, phi, theta, method, inverse=not left_mode, transpose=left_mode
+                    )
                     info['right'].append([jj, jj + 1, phi, theta])
         _warn_singular_gradient(singular)
         phase_angle = torch.angle(torch.diagonal(work, dim1=-2, dim2=-1))
         info['phase_angle_ori'] = phase_angle
-        for entry in info['right']:
+        kept, moved = (info['left'], info['right']) if left_mode else (info['right'], info['left'])
+        for entry in kept:
             entry[2] = _period_cut(entry[2], period_phi)
             entry[3] = _period_cut(entry[3], period_theta)
             info['MZI_list'].append(entry)
         phase_list = list(phase_angle.unbind(dim=-1))
-        for jj, ii, phi, theta in reversed(info['left']):
+        for jj, ii, phi, theta in reversed(moved):
             phi_, theta_, phase_list[jj], phase_list[ii] = _clements_diagonal_transform(
                 phi, theta, phase_list[jj], phase_list[ii], method
             )
