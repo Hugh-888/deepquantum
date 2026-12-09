@@ -562,6 +562,52 @@ def test_high_order_vacuum_moments_no_overflow_or_nan(backend):
         assert ket.grad is not None and torch.isfinite(ket.grad).all()
 
 
+def test_fock_high_order_gradients_through_zero_terms():
+    # Positive probabilities whose partial sums over one wire cancel at t = 0.
+    t = torch.tensor(0.0, dtype=torch.float64, requires_grad=True)
+    probs = 0.25 + t * torch.tensor([1.0, -1.0, -1.0, 1.0], dtype=torch.float64)
+    cir = dq.QumodeCircuit(2, 'vac', cutoff=2, basis=False, den_mat=True)
+    cir(state=torch.diag(probs.to(torch.complex128)).reshape(1, 2, 2, 2, 2))
+    cov = cir.photon_number_moments()[0][0, 0, 1]
+    m11 = cir.photon_number_moments(powers=[(1, 1)], centered=True).sum()
+    grad_cov = torch.autograd.grad(cov, t, retain_graph=True)[0]
+    grad_m11 = torch.autograd.grad(m11, t)[0]
+    torch.testing.assert_close(grad_m11, grad_cov)
+    torch.testing.assert_close(grad_m11, torch.tensor(1.0, dtype=torch.float64))
+
+    # A probability that is zero at t = 0 but has a nonzero derivative.
+    num = torch.arange(3, dtype=torch.float64)
+    options = {
+        'raw': ({}, lambda p, mean: (p * num**2).sum()),
+        'normal_ordered': ({'normal_ordered': True}, lambda p, mean: (p * num * (num - 1)).sum()),
+        'centered': ({'centered': True}, lambda p, mean: (p * (num - mean) ** 2).sum()),
+    }
+    for name, (kwargs, reference) in options.items():
+        t = torch.tensor(0.0, dtype=torch.float64, requires_grad=True)
+        probs = torch.stack([0.5 + 0 * t, 0.5 - t, t])
+        cir = dq.QumodeCircuit(1, 'vac', cutoff=3, basis=False, den_mat=True)
+        cir(state=torch.diag(probs.to(torch.complex128)).reshape(1, 3, 3))
+        value = cir.photon_number_moments(powers=[(2,)], **kwargs).sum()
+        expected = reference(probs, (probs * num).sum())
+        torch.testing.assert_close(value, expected, msg=name)
+        grad = torch.autograd.grad(value, t, retain_graph=True)[0]
+        torch.testing.assert_close(grad, torch.autograd.grad(expected, t)[0], msg=name)
+
+
+def test_fock_high_order_overflow_on_zero_probability():
+    # 63**200 overflows float64, but those levels have zero probability in the vacuum.
+    ket = torch.zeros(1, 64, dtype=torch.complex128, requires_grad=True)
+    cir = dq.QumodeCircuit(1, 'vac', cutoff=64, basis=False)
+    cir(state=ket + torch.eye(1, 64, dtype=torch.complex128))
+    loss = 0
+    for options in ({}, {'normal_ordered': True}, {'centered': True}):
+        val = cir.photon_number_moments(powers=[(200,)], **options)
+        torch.testing.assert_close(val, torch.zeros(1, 1, dtype=val.dtype), atol=0.0, rtol=0.0)
+        loss = loss + val.sum()
+    loss.backward()
+    assert ket.grad is not None and torch.isfinite(ket.grad).all()
+
+
 @pytest.mark.parametrize(
     'diag_probs, expected_var_slope, expected_m4_slope', [([0.0, 1.0], 0.0, 0.0), ([0.5, 0.5], 0.25, 0.0625)]
 )

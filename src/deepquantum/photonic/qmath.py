@@ -1566,6 +1566,32 @@ def photon_number_moments_bosonic(
     ).to(out_dtype)
 
 
+def _moment_factor(base: torch.Tensor, k: int, falling: bool) -> torch.Tensor:
+    """Return ``base ** k``, or the falling factorial ``base (base - 1) ... (base - k + 1)``."""
+    if not falling:
+        return base**k
+    factor = torch.ones_like(base)
+    for m in range(k):
+        factor = factor * (base - m)
+    return factor
+
+
+def _fock_moment_factor(prob: torch.Tensor, base: torch.Tensor, k: int, *, falling: bool, limit: float) -> torch.Tensor:
+    """Get the moment factor of each Fock level, skipping only out-of-range factors of zero probabilities.
+
+    A factor whose magnitude exceeds ``limit`` (the largest value of the probability dtype) cannot
+    be represented in the gradient of that probability, and a zero probability would turn it into
+    ``0 * inf = nan``. Only those entries have their base set to zero before the power is taken, so
+    neither the forward nor the backward pass touches the overflow. All other entries, including
+    zero probabilities with representable factors, keep their values and gradients.
+    """
+    with torch.no_grad():
+        skip = (prob == 0) & ~(_moment_factor(base, k, falling).abs() <= limit)
+    if bool(skip.any()):
+        base = torch.where(skip, torch.zeros_like(base), base)
+    return _moment_factor(base, k, falling)
+
+
 def photon_number_moments_fock(
     state: torch.Tensor,
     nmode: int,
@@ -1661,6 +1687,8 @@ def photon_number_moments_fock(
         return second, first
 
     num_acc = torch.arange(cutoff, dtype=acc_dtype, device=prob.device)
+    # Gradients flow back to the probabilities in their own dtype, so larger factors are not representable.
+    limit = torch.finfo(out_dtype).max
 
     def eval_fock_powers(w_in: torch.Tensor, p_in: torch.Tensor, target_rows: list[tuple[int, ...]]) -> torch.Tensor:
         p_acc = p_in.to(acc_dtype)
@@ -1685,36 +1713,19 @@ def photon_number_moments_fock(
             if resolved_centered and sum(row) == 1:
                 cols.append(torch.zeros_like(w_acc))
                 continue
+            # Reduce one wire at a time from the last axis. Every Fock level takes part, so terms
+            # whose current value is zero (or whose partial sums cancel) still carry gradients.
             p_act = marg_acc(active)
             for wire in reversed(active):
-                k = row[wire]
-                reduce_dims = tuple(range(p_act.ndim - 1))
-                support = (p_act != 0).any(dim=reduce_dims)
-                if not bool(support.any()):
-                    p_act = p_act.sum(dim=-1) * 0
-                    continue
-                idx = support.nonzero(as_tuple=False).flatten()
-                p_sub = p_act.index_select(-1, idx)
-                n_sub = num_acc.index_select(0, idx)
-                nonzero = p_sub != 0
-                if normal_ordered:
-                    n_bc = n_sub.reshape([1] * (p_sub.ndim - 1) + [-1]).expand_as(p_sub)
-                    n_safe = torch.where(nonzero, n_bc, torch.zeros_like(n_bc))
-                    factor = torch.ones_like(n_safe)
-                    for m in range(k):
-                        factor = factor * (n_safe - m)
-                    factor = torch.where(nonzero, factor, torch.zeros_like(factor))
-                    p_act = (p_sub * factor).sum(dim=-1)
-                elif resolved_centered:
+                shape = [1] * (p_act.ndim - 1) + [cutoff]
+                if resolved_centered:
                     assert means_acc is not None
-                    shape = [p_sub.shape[0]] + [1] * (p_sub.ndim - 2) + [idx.numel()]
-                    diff = (n_sub[None, :] - means_acc[:, wire : wire + 1]).reshape(shape).expand_as(p_sub)
-                    diff_safe = torch.where(nonzero, diff, torch.zeros_like(diff))
-                    p_act = (p_sub * (diff_safe**k)).sum(dim=-1)
+                    shape[0] = p_act.shape[0]
+                    base = (num_acc[None, :] - means_acc[:, wire : wire + 1]).reshape(shape)
                 else:
-                    n_bc = n_sub.reshape([1] * (p_sub.ndim - 1) + [-1]).expand_as(p_sub)
-                    n_safe = torch.where(nonzero, n_bc, torch.zeros_like(n_bc))
-                    p_act = (p_sub * (n_safe**k)).sum(dim=-1)
+                    base = num_acc.reshape(shape)
+                factor = _fock_moment_factor(p_act, base, row[wire], falling=normal_ordered, limit=limit)
+                p_act = (p_act * factor).sum(dim=-1)
             cols.append(p_act)
         return torch.stack(cols, dim=-1)
 
