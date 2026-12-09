@@ -184,6 +184,30 @@ def _apply_right_r_torch(
     return out
 
 
+def _track_singular_pair(singular: torch.Tensor | None, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor | None:
+    """Accumulate which batch entries eliminate a pair ``(a, b)`` with a (near-)zero entry.
+
+    The MZI angles of such a pair sit at the origin of polar coordinates: the forward values are valid,
+    but the angles only have direction-dependent derivatives, so reverse-mode gradients are not defined.
+    """
+    with torch.no_grad():
+        tol = 100 * torch.finfo(a.real.dtype).eps
+        hit = torch.minimum(a.abs(), b.abs()) <= tol
+    return hit if singular is None else singular | hit
+
+
+def _warn_singular_gradient(singular: torch.Tensor | None) -> None:
+    """Warn once per decomposition if a differentiable input hit a singular elimination pair."""
+    if singular is not None and bool(singular.any()):
+        warnings.warn(
+            'The unitary has a zero entry during the decomposition (e.g. identity, permutation or block-diagonal '
+            'blocks). The decomposed angles have no gradient there, so gradients through the decomposition may '
+            'be wrong.',
+            UserWarning,
+            stacklevel=4,
+        )
+
+
 def _clements_diagonal_transform(phi: Any, theta: Any, a1: Any, a2: Any, method: str) -> tuple[Any, Any, Any, Any]:
     """Commute a left MZI past the diagonal phase layer: ``T^{-1} D = D' T'``."""
     theta_ = theta
@@ -215,6 +239,13 @@ class UnitaryDecomposer:
     ``U = D @ T_r(M_K) @ ... @ T_r(M_1)``. For left-ordered methods (ending in ``'l'``), they
     satisfy ``U = T_l(M_1) @ ... @ T_l(M_K) @ D``, obtained via the exact transpose identity
     ``T_l = T_r^T``.
+
+    PyTorch inputs are differentiable where every eliminated pair of entries ``(a, b)`` is nonzero. Each
+    MZI takes ``theta = 2 * atan2(|a|, |b|)`` and a phase from ``angle(a)`` and ``angle(b)``, i.e. polar
+    coordinates of ``a / b``. When ``a`` or ``b`` vanishes, as for identity, permutation or block-diagonal
+    unitaries, the angles are still valid but only have direction-dependent derivatives, so reverse-mode
+    gradients there are not defined and can be wrong. A ``UserWarning`` is emitted when an input that
+    requires gradients hits such a pair.
 
     Args:
         unitary: The unitary matrix (``(N, N)``) or batch of unitary matrices (``(batch, N, N)``
@@ -380,16 +411,21 @@ class UnitaryDecomposer:
         n_dim = work.shape[-1]
         info: dict[str, Any] = {'N': n_dim, 'method': method, 'MZI_list': []}
         period_theta, period_phi = _get_periods(method)
+        track = unitary.requires_grad and torch.is_grad_enabled()
+        singular = None
         for i in range(n_dim):
             ii = n_dim - 1 - i
             for jj in range(ii)[::-1]:
                 a = work[:, ii, ii]
                 b = work[:, ii, jj]
+                if track:
+                    singular = _track_singular_pair(singular, a, b)
                 theta = 2 * torch.atan2(a.abs(), b.abs())
                 phi = torch.angle(b) - torch.angle(-a)
                 work = _apply_right_r_torch(work, jj, ii, phi, theta, method, inverse=True)
                 info['MZI_list'].append([jj, ii, _period_cut(phi, period_phi), _period_cut(theta, period_theta)])
         info['phase_angle'] = _period_cut(torch.angle(torch.diagonal(work, dim1=-2, dim2=-1)), 2 * torch.pi)
+        _warn_singular_gradient(singular)
         return info, work
 
     def _decomp_c_torch(self, unitary: torch.Tensor, method: str, mode: str) -> tuple[dict[str, Any], torch.Tensor]:
@@ -398,6 +434,8 @@ class UnitaryDecomposer:
         n_dim = work.shape[-1]
         info: dict[str, Any] = {'N': n_dim, 'method': method, 'MZI_list': [], 'right': [], 'left': []}
         period_theta, period_phi = _get_periods(method)
+        track = unitary.requires_grad and torch.is_grad_enabled()
+        singular = None
         for i in range(n_dim - 1):
             if i % 2:
                 for j in range(i + 1):
@@ -405,6 +443,8 @@ class UnitaryDecomposer:
                     ii = n_dim - 1 - i + j
                     a = work[:, ii - 1, jj]
                     b = work[:, ii, jj]
+                    if track:
+                        singular = _track_singular_pair(singular, a, b)
                     theta = 2 * torch.atan2(a.abs(), b.abs())
                     phi = torch.angle(b) - torch.angle(a)
                     work = _apply_left_r_torch(work, ii - 1, ii, phi, theta, method, inverse=False)
@@ -415,10 +455,13 @@ class UnitaryDecomposer:
                     ii = n_dim - 1 - i + j
                     a = work[:, ii, jj + 1]
                     b = work[:, ii, jj]
+                    if track:
+                        singular = _track_singular_pair(singular, a, b)
                     theta = 2 * torch.atan2(a.abs(), b.abs())
                     phi = torch.angle(b) - torch.angle(-a)
                     work = _apply_right_r_torch(work, jj, jj + 1, phi, theta, method, inverse=True)
                     info['right'].append([jj, jj + 1, phi, theta])
+        _warn_singular_gradient(singular)
         phase_angle = torch.angle(torch.diagonal(work, dim1=-2, dim2=-1))
         info['phase_angle_ori'] = phase_angle
         for entry in info['right']:

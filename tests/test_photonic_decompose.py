@@ -248,13 +248,46 @@ def test_autograd_through_decomposer_and_clements(method, phi_first):
         dim=-2,
     ).to(torch.cdouble)
 
-    _, _, dic = dq.UnitaryDecomposer(u_b, method).decomp()
+    # Mode 2 is decoupled, so the elimination meets zero entries and warns. The rotation keeps that block
+    # structure, so the gradient along this path is still exact.
+    with pytest.warns(UserWarning, match='zero entry during the decomposition'):
+        _, _, dic = dq.UnitaryDecomposer(u_b, method).decomp()
     cir = dq.Clements(nmode=3, init_state=[0, 0, 0], cutoff=2, phi_first=phi_first).double()
     u_rec = cir(data=cir.dict2data(dic, dtype=torch.double))
     loss = u_rec[:, 0, 1].real.sum()
     loss.backward()
     assert theta.grad is not None
     torch.testing.assert_close(theta.grad, -torch.cos(theta.detach()), atol=1e-10, rtol=1e-10)
+
+
+def _rotation_3x3(theta):
+    c, s = torch.cos(theta), torch.sin(theta)
+    z, o = torch.zeros_like(c), torch.ones_like(c)
+    rows = [torch.stack([c, -s, z], -1), torch.stack([s, c, z], -1), torch.stack([z, z, o], -1)]
+    return torch.stack(rows, -2).to(torch.cdouble)
+
+
+@pytest.mark.parametrize('method', ['cssr', 'cssl', 'rssr', 'cddl'])
+def test_singular_gradient_warning(method):
+    def warnings_of(unitary):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            dq.UnitaryDecomposer(unitary, method).decomp()
+        return [w for w in caught if 'zero entry during the decomposition' in str(w.message)]
+
+    # Zero entries with gradients: the review case theta = 0 and a permutation.
+    theta = torch.tensor([0.0], dtype=torch.double, requires_grad=True)
+    assert warnings_of(_rotation_3x3(theta))
+    perm = torch.eye(4, dtype=torch.cdouble)[[2, 0, 3, 1]].requires_grad_()
+    assert warnings_of(perm)
+
+    # No warning without gradients, under no_grad, for NumPy input, or for a generic unitary.
+    assert not warnings_of(_rotation_3x3(theta.detach()))
+    with torch.no_grad():
+        assert not warnings_of(perm)
+    assert not warnings_of(perm.detach().numpy())
+    u = torch.tensor(unitary_group.rvs(5, random_state=11), dtype=torch.cdouble, requires_grad=True)
+    assert not warnings_of(u)
 
 
 @pytest.mark.parametrize('device', ['cpu', 'cuda', 'mps'])
