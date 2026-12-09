@@ -8,15 +8,24 @@ photonic qumode circuits.
 import math
 import os
 import tempfile
+import warnings
 from collections.abc import Sequence
-from dataclasses import dataclass
 from itertools import combinations
 from typing import Any, TYPE_CHECKING
 
 import numpy as np
 
 if TYPE_CHECKING:
-    from openfermion import FermionOperator
+    from openfermion import FermionOperator, InteractionOperator, MolecularData
+
+FermionState = tuple[int, ...]
+"""Occupied spin-orbital indices of a Slater determinant in increasing order."""
+
+FockState = tuple[int, ...]
+"""Bosonic Fock occupation numbers of the ``n`` DMS modes."""
+
+FockTerm = tuple[float, FockState, FockState]
+"""Sparse Hamiltonian entry ``(coefficient, bra, ket)`` in the DMS bosonic basis."""
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -222,21 +231,26 @@ def _compute_hamiltonian_matrix(
     *,
     atol: float = 1e-8,
     imag_atol: float = 1e-12,
-) -> tuple[np.ndarray, list[tuple[int, ...]]]:
+) -> tuple[np.ndarray, list[FermionState], float]:
     """Compute the real Hamiltonian matrix in the ``n``-particle, ``m``-spin-orbital subspace.
 
-    The constant energy term of ``fermion_op`` is excluded from the returned matrix.
+    The constant energy term of ``fermion_op`` is excluded from the returned matrix. All nonzero
+    one- and two-body integrals are assembled, and the matrix is then symmetrized in place as
+    :math:`(H + H^T) / 2` to remove rounding differences between Hermitian-conjugate terms. Matrix
+    elements with magnitude at most ``atol`` are set to zero afterwards, so the result stays exactly
+    symmetric and every element differs from the untruncated matrix by at most ``atol``.
 
     Args:
         fermion_op: Normal-ordered real OpenFermion molecular Hamiltonian.
         n: Number of active electrons.
         m: Number of active spin-orbitals.
-        atol: Magnitude threshold below which extracted one-/two-body integrals are skipped.
+        atol: Magnitude threshold at or below which matrix elements are set to zero.
         imag_atol: Tolerance for imaginary coefficient noise.
 
     Returns:
-        ``(h_matrix, basis)`` where ``h_matrix`` has shape ``(C(m, n), C(m, n))`` and
-        ``basis`` is the ordered list of ``n``-electron Slater determinants.
+        ``(h_matrix, basis, constant)`` where ``h_matrix`` is a real symmetric array of shape
+        ``(C(m, n), C(m, n))``, ``basis`` is the ordered list of ``n``-electron Slater determinants,
+        and ``constant`` is the scalar term of ``fermion_op``.
     """
     if not _is_strict_int(n) or n < 0:
         raise ValueError('The number of active electrons n must be a non-negative integer.')
@@ -248,14 +262,12 @@ def _compute_hamiltonian_matrix(
     basis_to_idx = {state: idx for idx, state in enumerate(basis)}
     dim = len(basis)
 
-    h_integrals, v_integrals, _ = _extract_integrals(fermion_op, imag_atol=imag_atol)
+    h_integrals, v_integrals, constant = _extract_integrals(fermion_op, imag_atol=imag_atol)
     h_matrix = np.zeros((dim, dim), dtype=np.float64)
 
     for (p, q), h_pq in h_integrals.items():
         if p < 0 or q < 0 or p >= m or q >= m:
             raise ValueError(f'One-body orbital indices {(p, q)} are out of range for m={m} spin orbitals.')
-        if abs(h_pq) < atol:
-            continue
         for j, ket in enumerate(basis):
             applied = _apply_one_body(ket, p, q)
             if applied is not None:
@@ -265,19 +277,38 @@ def _compute_hamiltonian_matrix(
     for (p, q, r, s), v_pqrs in v_integrals.items():
         if min(p, q, r, s) < 0 or max(p, q, r, s) >= m:
             raise ValueError(f'Two-body orbital indices {(p, q, r, s)} are out of range for m={m} spin orbitals.')
-        if abs(v_pqrs) < atol:
-            continue
         for j, ket in enumerate(basis):
             applied = _apply_two_body(ket, p, q, r, s)
             if applied is not None:
                 bra, sign = applied
                 h_matrix[basis_to_idx[bra], j] += v_pqrs * sign
 
-    return h_matrix, basis
+    _symmetrize_and_truncate_inplace(h_matrix, atol)
+    return h_matrix, basis, constant
 
 
-def _dms_bosonic_state(fermion_state: tuple[int, ...]) -> tuple[int, ...]:
-    """Map an ordered ``n``-electron Slater determinant to its DMS bosonic Fock occupation tuple."""
+def _symmetrize_and_truncate_inplace(matrix: np.ndarray, atol: float) -> None:
+    """Replace a square matrix by :math:`(A + A^T) / 2` and zero entries with magnitude at most ``atol``.
+
+    Works row by row with O(dim) extra memory. Each mirrored pair receives the same value, so the
+    result is exactly symmetric.
+    """
+    for i in range(matrix.shape[0]):
+        avg = (matrix[i, i:] + matrix[i:, i]) * 0.5
+        avg[np.abs(avg) <= atol] = 0.0
+        matrix[i, i:] = avg
+        matrix[i:, i] = avg
+
+
+def _dms_bosonic_state(fermion_state: FermionState) -> FockState:
+    r"""Map an ordered ``n``-electron Slater determinant to its DMS bosonic Fock occupation tuple.
+
+    For occupied spin orbitals :math:`p_1 < p_2 < \dots < p_n`, the bosonic occupations are
+    :math:`q_n = p_1` and :math:`q_j = p_{n-j+1} - p_{n-j} - 1` for :math:`j = 1, \dots, n-1`,
+    i.e. the gaps between neighbouring occupied orbitals, starting from the highest one.
+
+    See https://arxiv.org/pdf/2404.10222 Eq.(50), Eq.(51)
+    """
     n = len(fermion_state)
     if n == 0:
         return ()
@@ -290,107 +321,124 @@ def _dms_bosonic_state(fermion_state: tuple[int, ...]) -> tuple[int, ...]:
 
 def _get_dms_mapping(
     h_f: np.ndarray,
-    n: int,
-    m: int,
+    basis: Sequence[FermionState],
     *,
     atol: float = 0.0,
-) -> tuple[list[tuple[float, tuple[int, ...], tuple[int, ...]]], dict[int, list[Any]]]:
-    """Convert a fermionic subspace Hamiltonian matrix to sparse DMS bosonic Fock transitions."""
+) -> tuple[list[FockTerm], dict[FermionState, FockState]]:
+    """Convert a fermionic subspace Hamiltonian matrix to sparse DMS bosonic Fock transitions.
+
+    An off-diagonal pair ``(k, j)`` and ``(j, k)`` is kept or dropped together, based on the larger
+    magnitude of the two entries, so the selected transitions stay Hermitian.
+
+    Args:
+        h_f: Hamiltonian matrix whose rows and columns follow ``basis``.
+        basis: Ordered Slater determinants of the fermionic subspace.
+        atol: Magnitude threshold above which matrix elements are included.
+
+    Returns:
+        ``(fock_terms, state_map)`` where ``fock_terms`` lists ``(coeff, bra_fock, ket_fock)``
+        entries and ``state_map`` maps each Slater determinant in ``basis`` to its Fock state.
+    """
     atol = _validate_non_negative_tol(atol, 'atol')
-    f_basis = list(combinations(range(m), n))
-    dim = len(f_basis)
+    dim = len(basis)
     if h_f.shape != (dim, dim):
         raise ValueError(f'Expected h_f with shape {(dim, dim)}, got {h_f.shape}.')
 
-    mapping: dict[int, list[Any]] = {}
-    for i, p in enumerate(f_basis):
-        mapping[i] = ['F:', p, 'B:', _dms_bosonic_state(p)]
+    state_map = {det: _dms_bosonic_state(det) for det in basis}
+    fock_basis = list(state_map.values())
+    abs_h = np.abs(h_f)
+    rows, cols = np.nonzero(np.maximum(abs_h, abs_h.T) > atol)
+    fock_terms = [(float(h_f[k, j]), fock_basis[k], fock_basis[j]) for k, j in zip(rows, cols, strict=True)]
+    return fock_terms, state_map
 
-    rows, cols = np.nonzero(np.abs(h_f) > atol)
-    fock_mapping = [(float(h_f[k, j]), mapping[k][-1], mapping[j][-1]) for k, j in zip(rows, cols, strict=True)]
-    return fock_mapping, mapping
 
-
-@dataclass(frozen=True)
-class FermionToBosonConfig:
-    """Validated, immutable configuration for :class:`FermionToBosonMapper`.
-
-    Args:
-        geometry: Molecular structure, for example
-            ``[('H', (0.0, 0.0, 0.0)), ('H', (0.0, 0.0, 0.74))]``.
-        basis: Quantum chemistry basis set such as ``'sto-3g'`` or ``'6-31g'``.
-        multiplicity: Spin multiplicity ``2S + 1`` (positive integer).
-        charge: Net molecular charge.
-        n_electrons: Total number of electrons in the full molecular system.
-        occupied_indices: Spatial orbital indices frozen as doubly occupied core orbitals.
-            Default: ``()``
-        active_indices: Spatial orbital indices forming the active space. When ``None``, all
-            spatial orbitals outside ``occupied_indices`` are used after running PySCF.
-            Default: ``None``
-    """
-
-    geometry: tuple[tuple[str, tuple[float, float, float]], ...]
-    basis: str
-    multiplicity: int
-    charge: int
-    n_electrons: int
-    occupied_indices: tuple[int, ...] = ()
-    active_indices: tuple[int, ...] | None = None
-
-    def __post_init__(self) -> None:
-        geometry = _normalize_geometry(self.geometry)
-        if not isinstance(self.basis, str) or not self.basis.strip():
-            raise ValueError('basis must be a non-empty string.')
-        if not _is_strict_int(self.multiplicity) or int(self.multiplicity) < 1:
-            raise ValueError('multiplicity must be an integer >= 1.')
-        if not _is_strict_int(self.charge):
-            raise ValueError('charge must be an integer.')
-        if not _is_strict_int(self.n_electrons) or int(self.n_electrons) < 0:
-            raise ValueError('n_electrons must be a non-negative integer.')
-
-        multiplicity = int(self.multiplicity)
-        charge = int(self.charge)
-        n_electrons = int(self.n_electrons)
-        unpaired = multiplicity - 1
-        if n_electrons < unpaired or (n_electrons - unpaired) % 2 != 0:
-            raise ValueError(
-                f'multiplicity={multiplicity} is incompatible with n_electrons={n_electrons}: '
-                'n_electrons - (multiplicity - 1) must be a non-negative even integer.'
-            )
-
-        occupied = _normalize_orbital_indices(self.occupied_indices, 'occupied_indices')
-        active = (
-            None if self.active_indices is None else _normalize_orbital_indices(self.active_indices, 'active_indices')
+def _check_active_space(n_active_electrons: int, n_active_orbitals: int, multiplicity: int) -> None:
+    """Check that an active space of spatial orbitals can hold the active electrons and spin."""
+    if n_active_orbitals == 0:
+        raise ValueError('The active space must contain at least one spatial orbital.')
+    if 2 * n_active_orbitals < n_active_electrons:
+        raise ValueError('The number of active spin orbitals must be at least the number of active electrons.')
+    n_alpha = (n_active_electrons + multiplicity - 1) // 2
+    if n_active_orbitals < n_alpha:
+        raise ValueError(
+            f'Active space has {n_active_orbitals} spatial orbital(s), which cannot hold {n_alpha} '
+            f'majority-spin electron(s) for n_active={n_active_electrons} and multiplicity={multiplicity}.'
         )
-        if active is not None and set(occupied).intersection(active):
-            raise ValueError('occupied_indices and active_indices must be disjoint.')
 
-        n_active_electrons = n_electrons - 2 * len(occupied)
-        if n_active_electrons < 0:
-            raise ValueError('The number of active electrons must be non-negative.')
-        if n_active_electrons < unpaired:
-            raise ValueError(
-                f'Active space has {n_active_electrons} electron(s) after freezing {len(occupied)} '
-                f'core orbital(s), which cannot accommodate {unpaired} unpaired electron(s) for '
-                f'multiplicity={multiplicity}.'
-            )
-        if active is not None:
-            if 2 * len(active) < n_active_electrons:
-                raise ValueError('The number of active spin orbitals must be at least the number of active electrons.')
-            n_alpha = (n_active_electrons + unpaired) // 2
-            if len(active) < n_alpha:
-                raise ValueError(
-                    f'Active space has {len(active)} spatial orbital(s), which cannot hold {n_alpha} '
-                    f'majority-spin electron(s) for n_active={n_active_electrons} and multiplicity={multiplicity}.'
-                )
 
-        object.__setattr__(self, 'geometry', geometry)
-        object.__setattr__(self, 'basis', self.basis.strip())
-        object.__setattr__(self, 'multiplicity', multiplicity)
-        object.__setattr__(self, 'charge', charge)
-        object.__setattr__(self, 'n_electrons', n_electrons)
-        object.__setattr__(self, 'occupied_indices', occupied)
-        object.__setattr__(self, 'active_indices', active)
+def _check_matrix_size(n: int, m: int, max_memory_gib: float) -> None:
+    """Raise before allocating a dense ``C(m, n) x C(m, n)`` float64 matrix above ``max_memory_gib``."""
+    dim = math.comb(m, n)
+    memory_gib = dim * dim * 8 / 2**30
+    if memory_gib > max_memory_gib:
+        raise ValueError(
+            f'The {n}-electron subspace of {m} active spin orbitals has dimension {dim}, so the dense '
+            f'Hamiltonian matrix needs {memory_gib:.3g} GiB, which exceeds max_memory_gib={max_memory_gib:g}. '
+            'Choose a smaller active space with active_indices/occupied_indices or raise max_memory_gib.'
+        )
+
+
+def _validate_mapper_args(
+    geometry: Sequence[tuple[str, Sequence[float]]],
+    basis: str,
+    multiplicity: int,
+    charge: int,
+    n_electrons: int,
+    occupied_indices: Sequence[int] | None,
+    active_indices: Sequence[int] | None,
+) -> tuple[
+    tuple[tuple[str, tuple[float, float, float]], ...],
+    str,
+    int,
+    int,
+    int,
+    tuple[int, ...],
+    tuple[int, ...] | None,
+]:
+    """Validate and normalize the molecular arguments of :class:`FermionToBosonMapper`.
+
+    Returns:
+        ``(geometry, basis, multiplicity, charge, n_electrons, occupied_indices, active_indices)``
+        with immutable tuples for geometry and orbital indices.
+    """
+    geometry_norm = _normalize_geometry(geometry)
+    if not isinstance(basis, str) or not basis.strip():
+        raise ValueError('basis must be a non-empty string.')
+    if not _is_strict_int(multiplicity) or int(multiplicity) < 1:
+        raise ValueError('multiplicity must be an integer >= 1.')
+    if not _is_strict_int(charge):
+        raise ValueError('charge must be an integer.')
+    if not _is_strict_int(n_electrons) or int(n_electrons) < 0:
+        raise ValueError('n_electrons must be a non-negative integer.')
+
+    multiplicity = int(multiplicity)
+    charge = int(charge)
+    n_electrons = int(n_electrons)
+    unpaired = multiplicity - 1
+    if n_electrons < unpaired or (n_electrons - unpaired) % 2 != 0:
+        raise ValueError(
+            f'multiplicity={multiplicity} is incompatible with n_electrons={n_electrons}: '
+            'n_electrons - (multiplicity - 1) must be a non-negative even integer.'
+        )
+
+    occupied = _normalize_orbital_indices(occupied_indices, 'occupied_indices')
+    active = None if active_indices is None else _normalize_orbital_indices(active_indices, 'active_indices')
+    if active is not None and set(occupied).intersection(active):
+        raise ValueError('occupied_indices and active_indices must be disjoint.')
+
+    n_active_electrons = n_electrons - 2 * len(occupied)
+    if n_active_electrons < 0:
+        raise ValueError('The number of active electrons must be non-negative.')
+    if n_active_electrons < unpaired:
+        raise ValueError(
+            f'Active space has {n_active_electrons} electron(s) after freezing {len(occupied)} '
+            f'core orbital(s), which cannot accommodate {unpaired} unpaired electron(s) for '
+            f'multiplicity={multiplicity}.'
+        )
+    if active is not None:
+        _check_active_space(n_active_electrons, len(active), multiplicity)
+
+    return geometry_norm, basis.strip(), multiplicity, charge, n_electrons, occupied, active
 
 
 class FermionToBosonMapper:
@@ -399,7 +447,14 @@ class FermionToBosonMapper:
     This class uses OpenFermion and PySCF (optional extra ``deepquantum[qchem]``) to compute
     the molecular electronic Hamiltonian and applies the Dhar-Mandal-Suryanarayana (DMS)
     bijection to map the fixed-particle fermionic subspace onto bosonic Fock states for
-    photonic qumode simulations.
+    photonic qumode simulations. An ``n``-electron Slater determinant of ``m`` spin orbitals
+    maps to a Fock state of ``n`` qumodes with total photon number at most ``m - n``.
+
+    See https://arxiv.org/pdf/hep-th/0509164 for the DMS bosonization and
+    https://arxiv.org/pdf/2404.10222 Eq.(50), Eq.(51) for the state mapping of electronic structure.
+
+    Coordinates in ``geometry`` are in angstrom (Å). ``h_matrix``, ``h_fock``, ``constant`` and
+    :meth:`fci_energy` are in Hartree.
 
     Important semantics and boundaries:
 
@@ -407,121 +462,155 @@ class FermionToBosonMapper:
       energy) is stored separately in ``self.constant`` and is **not** included on the diagonal
       of ``h_matrix`` or in the mapped ``h_fock`` terms. Total molecular eigenvalues are given
       by ``eigval(h_matrix) + self.constant``.
+    - **Fixed electron number, unrestricted spin**: ``h_matrix`` acts on all ``n``-electron Slater
+      determinants of the ``m`` active spin orbitals. It fixes the electron number but neither the
+      spin projection nor the total spin, so its lowest eigenvalue can belong to a different spin
+      state than ``multiplicity``. ``multiplicity`` only selects the SCF reference.
+    - **SCF reference**: The molecular orbitals come from a PySCF RHF (``multiplicity == 1``) or
+      ROHF calculation. If the SCF does not converge, a ``RuntimeWarning`` is emitted and
+      ``self.scf_converged`` is ``False``.
+    - **Matrix size**: ``h_matrix`` is dense with dimension ``C(m, n)``.
+      :meth:`construct_h_fermion` raises ``ValueError`` before allocating it when it would exceed
+      ``max_memory_gib``.
     - **Real normal-ordered molecular Hamiltonians**: The subspace builder expects a real-valued,
       particle-number-conserving, normal-ordered molecular Hamiltonian with 0-, 1-, and 2-body
       terms (as returned by OpenFermion's ``get_fermion_operator(hamiltonian)``). Complex
       coefficients above numerical noise or non-normal-ordered terms raise ``ValueError``.
-    - **Integral truncation**: In :meth:`construct_h_fermion`, one- and two-body integrals with
-      magnitude strictly below ``atol`` (default ``1e-8``) are omitted when assembling
-      ``h_matrix``.
+    - **Matrix-element truncation**: :meth:`construct_h_fermion` assembles all nonzero integrals,
+      symmetrizes the matrix, and then sets matrix elements with magnitude at most ``atol``
+      (default ``1e-8``) to zero. ``h_matrix`` is exactly symmetric, and each element differs from
+      the untruncated matrix by at most ``atol``.
+    - **Read-only configuration**: The molecular arguments are validated once at construction and
+      exposed as read-only properties, together with the derived ``n`` and ``m``. Create a new
+      mapper to use a different molecule or active space.
 
     Args:
-        geometry: Molecular structure, e.g.
-            ``[('H', (0.0, 0.0, 0.0)), ('H', (0.0, 0.0, 0.74))]``. Required unless ``config`` is
-            provided.
-        basis: Quantum chemistry basis set (e.g. ``'sto-3g'``, ``'6-31g'``). Required unless
-            ``config`` is provided.
-        multiplicity: Spin multiplicity ``2S + 1`` (usually ``1`` for closed-shell). Required
-            unless ``config`` is provided.
-        charge: Net charge of the molecule. Required unless ``config`` is provided.
-        n_electrons: Total number of electrons in the full system. Required unless ``config`` is
-            provided.
+        geometry: Molecular structure with coordinates in angstrom, e.g.
+            ``[('H', (0.0, 0.0, 0.0)), ('H', (0.0, 0.0, 0.74))]``.
+        basis: Quantum chemistry basis set (e.g. ``'sto-3g'``, ``'6-31g'``).
+        multiplicity: Spin multiplicity ``2S + 1`` (usually ``1`` for closed-shell).
+        charge: Net charge of the molecule.
+        n_electrons: Total number of electrons in the full system.
         occupied_indices: Spatial orbital indices frozen as doubly occupied core orbitals.
             Default: ``None`` (no frozen core)
         active_indices: Spatial orbital indices that define the active space. When ``None``, all
             spatial orbitals outside ``occupied_indices`` are selected after running PySCF.
             Default: ``None``
-        config: Optional pre-built :class:`FermionToBosonConfig`. Cannot be combined with the
-            individual molecular arguments above. Default: ``None``
     """
 
     def __init__(
         self,
-        geometry: Sequence[tuple[str, Sequence[float]]] | None = None,
-        basis: str | None = None,
-        multiplicity: int | None = None,
-        charge: int | None = None,
-        n_electrons: int | None = None,
+        geometry: Sequence[tuple[str, Sequence[float]]],
+        basis: str,
+        multiplicity: int,
+        charge: int,
+        n_electrons: int,
         occupied_indices: Sequence[int] | None = None,
         active_indices: Sequence[int] | None = None,
-        *,
-        config: FermionToBosonConfig | None = None,
     ) -> None:
-        raw_fields = (geometry, basis, multiplicity, charge, n_electrons, occupied_indices, active_indices)
-        if config is not None:
-            if any(field is not None for field in raw_fields):
-                raise ValueError('Pass either config or individual molecular arguments, not both.')
-            if not isinstance(config, FermionToBosonConfig):
-                raise TypeError(f'config must be a FermionToBosonConfig, got {type(config).__name__}.')
-            resolved_config = config
-        else:
-            missing = [
-                name
-                for name, value in (
-                    ('geometry', geometry),
-                    ('basis', basis),
-                    ('multiplicity', multiplicity),
-                    ('charge', charge),
-                    ('n_electrons', n_electrons),
-                )
-                if value is None
-            ]
-            if missing:
-                raise ValueError(f'Missing required molecular argument(s): {", ".join(missing)}.')
-            assert geometry is not None
-            assert basis is not None
-            assert multiplicity is not None
-            assert charge is not None
-            assert n_electrons is not None
-            resolved_config = FermionToBosonConfig(
-                geometry=geometry,  # type: ignore[arg-type]
-                basis=basis,
-                multiplicity=multiplicity,
-                charge=charge,
-                n_electrons=n_electrons,
-                occupied_indices=occupied_indices,  # type: ignore[arg-type]
-                active_indices=active_indices,  # type: ignore[arg-type]
-            )
+        (
+            self._geometry,
+            self._basis,
+            self._multiplicity,
+            self._charge,
+            self._n_electrons,
+            self._occupied_indices,
+            self._requested_active_indices,
+        ) = _validate_mapper_args(geometry, basis, multiplicity, charge, n_electrons, occupied_indices, active_indices)
+        # Filled from PySCF by construct_h_fermion() when active_indices is None.
+        self._resolved_active_indices: tuple[int, ...] | None = None
 
-        self.config = resolved_config
-        self.geometry = resolved_config.geometry
-        self.basis = resolved_config.basis
-        self.multiplicity = resolved_config.multiplicity
-        self.charge = resolved_config.charge
-        self.n_electrons = resolved_config.n_electrons
-        self.occupied_indices = resolved_config.occupied_indices
-        self.active_indices = resolved_config.active_indices
-        self.n = self.n_electrons - 2 * len(self.occupied_indices)
-        self.m: int | None = None if self.active_indices is None else 2 * len(self.active_indices)
-
-        self.molecule: Any = None
-        self.hamiltonian: Any = None
+        self.molecule: MolecularData | None = None
+        self.scf_converged: bool | None = None
+        self.hamiltonian: InteractionOperator | None = None
         self.constant: float | None = None
-        self.fermion_op: Any = None
-        self.basis_f: list[tuple[int, ...]] | None = None
+        self.fermion_op: FermionOperator | None = None
+        self.basis_f: list[FermionState] | None = None
         self.h_matrix: np.ndarray | None = None
-        self.h_fock: list[tuple[float, tuple[int, ...], tuple[int, ...]]] | None = None
-        self.map_dic: dict[int, list[Any]] | None = None
+        self.h_fock: list[FockTerm] | None = None
+        self.map_dic: dict[FermionState, FockState] | None = None
+        self._fci_energy: float | None = None
 
-    def construct_h_fermion(self, atol: float = 1e-8) -> np.ndarray:
+    @property
+    def geometry(self) -> tuple[tuple[str, tuple[float, float, float]], ...]:
+        """Normalized molecular geometry."""
+        return self._geometry
+
+    @property
+    def basis(self) -> str:
+        """Quantum chemistry basis set."""
+        return self._basis
+
+    @property
+    def multiplicity(self) -> int:
+        """Spin multiplicity ``2S + 1``."""
+        return self._multiplicity
+
+    @property
+    def charge(self) -> int:
+        """Net molecular charge."""
+        return self._charge
+
+    @property
+    def n_electrons(self) -> int:
+        """Total number of electrons in the full molecular system."""
+        return self._n_electrons
+
+    @property
+    def occupied_indices(self) -> tuple[int, ...]:
+        """Spatial orbital indices frozen as doubly occupied core orbitals."""
+        return self._occupied_indices
+
+    @property
+    def active_indices(self) -> tuple[int, ...] | None:
+        """Active spatial orbital indices.
+
+        ``None`` until :meth:`construct_h_fermion` resolves them when they were not given.
+        """
+        if self._requested_active_indices is not None:
+            return self._requested_active_indices
+        return self._resolved_active_indices
+
+    @property
+    def n(self) -> int:
+        """Number of active electrons."""
+        return self._n_electrons - 2 * len(self._occupied_indices)
+
+    @property
+    def m(self) -> int | None:
+        """Number of active spin orbitals, or ``None`` before the active space is resolved."""
+        active = self.active_indices
+        return None if active is None else 2 * len(active)
+
+    def construct_h_fermion(self, atol: float = 1e-8, max_memory_gib: float = 4.0) -> np.ndarray:
         """Build the molecular fermionic Hamiltonian matrix in the active ``n``-electron subspace.
 
-        Runs SCF and FCI with PySCF via OpenFermion, extracts the normal-ordered molecular
+        Runs an SCF calculation with PySCF via OpenFermion, extracts the normal-ordered molecular
         Hamiltonian in the configured active space, and assembles the real-valued subspace matrix.
-        The scalar constant energy offset (nuclear repulsion plus frozen-core energy) is stored
-        on ``self.constant`` and is **not** added to the diagonal of the returned matrix. When
-        ``active_indices`` was omitted (``None``), ``self.active_indices`` and ``self.m`` are
-        populated on the instance while ``self.config`` remains immutable.
+        No FCI calculation is run here; see :meth:`fci_energy`. The scalar constant energy offset
+        (nuclear repulsion plus frozen-core energy) is stored on ``self.constant`` and is **not**
+        added to the diagonal of the returned matrix. When ``active_indices`` was omitted
+        (``None``), all non-frozen spatial orbitals are selected and reported by
+        ``self.active_indices`` and ``self.m`` afterwards.
 
         Args:
-            atol: Magnitude threshold below which extracted one- and two-body integrals are
-                skipped when building the matrix. Default: ``1e-8``
+            atol: Magnitude threshold at or below which elements of the symmetrized matrix are
+                set to zero. Default: ``1e-8``
+            max_memory_gib: Upper bound in GiB on the dense float64 matrix of dimension
+                ``C(m, n)``. A larger subspace raises ``ValueError`` before the matrix is
+                allocated. Default: ``4.0``
 
         Returns:
             Real symmetric NumPy array of shape ``(C(m, n), C(m, n))`` representing the active-space
-            fermionic Hamiltonian without the constant offset.
+            fermionic Hamiltonian without the constant offset, in Hartree.
+
+        Warns:
+            RuntimeWarning: If the PySCF SCF calculation does not converge.
         """
         atol = _validate_non_negative_tol(atol, 'atol')
+        max_memory_gib = _validate_non_negative_tol(max_memory_gib, 'max_memory_gib')
+        if self._requested_active_indices is not None:
+            _check_matrix_size(self.n, 2 * len(self._requested_active_indices), max_memory_gib)
 
         try:
             from openfermion import get_fermion_operator
@@ -546,52 +635,56 @@ class FermionToBosonMapper:
                     f'Configured n_electrons={self.n_electrons} does not match the molecule electron count '
                     f'({molecule.n_electrons}) implied by geometry and charge={self.charge}.'
                 )
-            molecule = run_pyscf(molecule, run_scf=True, run_fci=True)
+            molecule = run_pyscf(molecule, run_scf=True, run_fci=False)
+
+        scf_converged = bool(molecule._pyscf_data['scf'].converged)
+        if not scf_converged:
+            warnings.warn(
+                f'The PySCF SCF calculation did not converge (E_HF = {molecule.hf_energy:.10g} Hartree); '
+                'the Hamiltonian is expressed in unconverged molecular orbitals, so frozen-core and '
+                'active-space results may be unreliable.',
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
         n_orbitals = int(molecule.n_orbitals)
         for idx in self.occupied_indices:
             if idx >= n_orbitals:
                 raise ValueError(f'occupied_indices entry {idx} is out of range for {n_orbitals} spatial orbitals.')
 
-        if self.active_indices is None:
+        if self._requested_active_indices is None:
             occupied_set = set(self.occupied_indices)
             active_indices = tuple(i for i in range(n_orbitals) if i not in occupied_set)
+            _check_active_space(self.n, len(active_indices), self.multiplicity)
+            _check_matrix_size(self.n, 2 * len(active_indices), max_memory_gib)
         else:
-            for idx in self.active_indices:
+            for idx in self._requested_active_indices:
                 if idx >= n_orbitals:
                     raise ValueError(f'active_indices entry {idx} is out of range for {n_orbitals} spatial orbitals.')
-            active_indices = self.active_indices
-
+            active_indices = self._requested_active_indices
         m = 2 * len(active_indices)
-        if m < self.n:
-            raise ValueError('The number of active spin orbitals must be at least the number of active electrons.')
-        n_alpha = (self.n + self.multiplicity - 1) // 2
-        if len(active_indices) < n_alpha:
-            raise ValueError(
-                f'Active space has {len(active_indices)} spatial orbital(s), which cannot hold {n_alpha} '
-                f'majority-spin electron(s) for n_active={self.n} and multiplicity={self.multiplicity}.'
-            )
 
         hamiltonian = molecule.get_molecular_hamiltonian(
             occupied_indices=list(self.occupied_indices) if self.occupied_indices else None,
             active_indices=list(active_indices),
         )
         fermion_op = get_fermion_operator(hamiltonian)
-        h_matrix, basis_f = _compute_hamiltonian_matrix(fermion_op, self.n, m, atol=atol)
+        h_matrix, basis_f, constant = _compute_hamiltonian_matrix(fermion_op, self.n, m, atol=atol)
 
-        self.active_indices = active_indices
-        self.m = m
+        self._resolved_active_indices = active_indices
         self.molecule = molecule
+        self.scf_converged = scf_converged
         self.hamiltonian = hamiltonian
-        self.constant = float(np.real(hamiltonian.constant))
+        self.constant = constant
         self.fermion_op = fermion_op
         self.basis_f = basis_f
         self.h_matrix = h_matrix
         self.h_fock = None
         self.map_dic = None
+        self._fci_energy = None
         return h_matrix
 
-    def mapping(self, atol: float = 0.0) -> list[tuple[float, tuple[int, ...], tuple[int, ...]]]:
+    def mapping(self, atol: float = 0.0) -> list[FockTerm]:
         """Map the fermionic subspace Hamiltonian to sparse DMS bosonic Fock-space terms.
 
         Requires :meth:`construct_h_fermion` to have been called first. The returned entries
@@ -599,22 +692,39 @@ class FermionToBosonMapper:
 
         Args:
             atol: Magnitude threshold above which matrix elements of ``self.h_matrix`` are
-                included in the sparse bosonic list. Default: ``0.0`` (all nonzero entries)
+                included in the sparse bosonic list. Mirrored off-diagonal elements are kept or
+                dropped together. Default: ``0.0`` (all nonzero entries)
 
         Returns:
             List of ``(coeff, bra_fock, ket_fock)`` tuples where ``bra_fock`` and ``ket_fock``
-            are ``self.n``-mode bosonic Fock occupation tuples.
+            are ``self.n``-mode bosonic Fock occupation tuples. ``self.map_dic`` maps each Slater
+            determinant in ``self.basis_f`` to its Fock state.
         """
-        if self.h_matrix is None or self.m is None:
+        if self.h_matrix is None or self.basis_f is None:
             raise RuntimeError('Call construct_h_fermion() before mapping().')
-        self.h_fock, self.map_dic = _get_dms_mapping(self.h_matrix, self.n, self.m, atol=atol)
+        self.h_fock, self.map_dic = _get_dms_mapping(self.h_matrix, self.basis_f, atol=atol)
         return self.h_fock
 
     def fci_energy(self) -> float:
-        """Return the full-system FCI ground-state energy computed by PySCF.
+        """Return the full-system FCI ground-state energy in Hartree, computed by PySCF on demand.
 
-        Requires :meth:`construct_h_fermion` to have been called first.
+        The FCI runs over all electrons and spatial orbitals of the molecule in the SCF orbital
+        basis, with the spin projection set by ``multiplicity``. It ignores ``occupied_indices``
+        and ``active_indices``, and the result is cached until :meth:`construct_h_fermion` runs
+        again. It is a reference energy and in general differs from
+        ``min(eigval(h_matrix)) + self.constant``: a frozen core or a truncated active space
+        restricts the determinants in ``h_matrix``, and because ``h_matrix`` does not restrict the
+        spin, its lowest eigenvalue may belong to another spin state, e.g. the singlet ground state
+        of H2 when ``multiplicity=3``. Requires :meth:`construct_h_fermion` to have been called first.
         """
         if self.molecule is None:
             raise RuntimeError('Call construct_h_fermion() before fci_energy().')
-        return float(self.molecule.fci_energy)
+        if self._fci_energy is None:
+            from pyscf import fci
+
+            pyscf_data = self.molecule._pyscf_data
+            solver = fci.FCI(pyscf_data['mol'], pyscf_data['scf'].mo_coeff)
+            solver.verbose = 0
+            energy, _ = solver.kernel()
+            self._fci_energy = float(energy)
+        return self._fci_energy
