@@ -781,6 +781,14 @@ def _homodyne_moments(
     return torch.stack([_bargmann_derivative(projected, term) for term in indices], dim=-1).real
 
 
+def _generating_weight(generating: BargmannPolyExp) -> torch.Tensor:
+    r"""Evaluate the state weight :math:`G(0, 0) = \operatorname{Tr}\rho` of a moment generating function."""
+    if not generating.naux:
+        # Each Gaussian term equals its coefficient at the origin.
+        return generating.coeff_c.sum(1).real
+    return _bargmann_derivative(generating, ()).real
+
+
 def _photon_number_moments(
     generating: BargmannPolyExp,
     powers: list[tuple[int, ...]] | None,
@@ -895,14 +903,16 @@ def _photon_number_moments(
         return result if normalize else result * weight_real[:, None]
 
     gen_eval = generating
-    w_eval = weight_real
     if not normal_ordered and out_dtype == torch.float32 and generating.device.type != 'mps':
         gen_eval = BargmannPolyExp._from_tensors(
             generating.mat_a.to(torch.complex128),
             generating.vec_b.to(torch.complex128),
             generating.coeff_c.to(torch.complex128),
         )
-        w_eval = weight_real.to(torch.float64)
+    # Central moments cancel terms of order mean**k, so a relative weight error eps becomes an absolute
+    # error of about eps * mean**k. Take the weight G(0, 0) from the same generating function and
+    # precision as the factorial moments instead of upcasting the lower-precision state weight.
+    w_eval = _generating_weight(gen_eval)
     factorial_orders = _required_factorial_orders(powers, normal_ordered=normal_ordered, centered=centered)
     fmap = eval_factorial(gen_eval, w_eval, factorial_orders)
     return _combine_factorial_moments(

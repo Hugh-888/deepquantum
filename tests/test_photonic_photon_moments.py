@@ -672,6 +672,54 @@ def test_zero_weight_jvp_includes_component_changes(shift):
             torch.testing.assert_close(tangent, torch.tensor(0.25, dtype=torch.float64), msg=fn.__name__)
 
 
+def test_bargmann_high_order_centered_moments_of_number_state():
+    # Post-selection leaves the deterministic number state |8>, whose central moments all vanish.
+    cir = dq.QumodeCircuit(2, [8, 0], backend='bargmann')
+    cir.bs([0, 1], [0.1, 0.0])
+    cir()
+    state, _ = cir.post_select(1, 0, normalize=False)
+    central = state.photon_number_moments(powers=[(2,), (4,), (8,)], centered=True)
+    # The terms cancelled here are of order 8**8; the result must vanish far below that scale.
+    torch.testing.assert_close(central, torch.zeros_like(central), atol=1e-3, rtol=0.0)
+    raw = state.photon_number_moments(powers=[(1,), (8,)])
+    torch.testing.assert_close(raw, torch.tensor([[8.0, 8.0**8]]), rtol=1e-5, atol=0.0)
+
+
+@pytest.mark.parametrize('backend', ['gaussian', 'bosonic'])
+def test_bright_coherent_high_order_moments_match_poisson(backend):
+    cir = dq.QumodeCircuit(1, 'vac', backend=backend)
+    cir.d(0, 100.0, 0.0)
+    cir()
+    lam = cir.photon_number_moments()[1].item()
+    torch.testing.assert_close(lam, 1e4, rtol=1e-6, atol=0.0)
+    # Poisson moments from all cumulants equal to lam.
+    central = [lam, lam, 3 * lam**2 + lam, 105 * lam**4 + 490 * lam**3 + 119 * lam**2 + lam]
+    raw = [lam**2 + lam, lam**3 + 3 * lam**2 + lam]
+    got_central = cir.photon_number_moments(powers=[(2,), (3,), (4,), (8,)], centered=True)
+    got_raw = cir.photon_number_moments(powers=[(2,), (3,)])
+    torch.testing.assert_close(got_central.double(), torch.tensor([central], dtype=torch.float64), rtol=1e-5, atol=0.0)
+    torch.testing.assert_close(got_raw.double(), torch.tensor([raw], dtype=torch.float64), rtol=1e-5, atol=0.0)
+
+
+def test_bosonic_single_component_powers_scale_with_weight():
+    # Coherent state with |alpha|^2 = 1: central moments 1, 1, 4 for orders 2, 3, 4.
+    scale = dqp.hbar / (4 * dqp.kappa**2)
+
+    def moments(t):
+        mean = torch.tensor([[[2.0 * scale**0.5], [0.0]]], dtype=torch.cfloat)
+        cir = dq.QumodeCircuit(1, 'vac', backend='bosonic')
+        cir(state=[(scale * torch.eye(2))[None, None], mean[None], t.reshape(1, 1).to(torch.cfloat)])
+        return cir.photon_number_moments(powers=[(2,), (3,), (4,)], centered=True, normalize=False)
+
+    expected = torch.tensor([[1.0, 1.0, 4.0]])
+    torch.testing.assert_close(moments(torch.tensor(0.3)), 0.3 * expected)
+    _, tangent = torch.func.jvp(moments, (torch.tensor(0.0),), (torch.tensor(1.0),))
+    torch.testing.assert_close(tangent, expected)
+    t = torch.tensor(0.0, requires_grad=True)
+    grad = torch.autograd.grad(moments(t).sum(), t)[0]
+    torch.testing.assert_close(grad, expected.sum())
+
+
 def test_single_gaussian_zero_weight_derivatives_are_linear():
     # A coherent state with |alpha|^2 = 1 scaled by the weight t has unnormalized variance t.
     def bargmann(t):

@@ -1514,7 +1514,12 @@ def photon_number_moments_bosonic(
     centered: bool | None = None,
     normalize: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor] | torch.Tensor:
-    """Get 2nd-order or arbitrary higher-order photon-number moments for Bosonic states."""
+    """Get 2nd-order or arbitrary higher-order photon-number moments for Bosonic states.
+
+    A single real Gaussian component uses the cumulant recurrence of the Gaussian backend. Several
+    components combine Wick factorial moments, so high-order raw-to-central conversions of bright
+    states whose components have similar mean photon numbers lose accuracy.
+    """
     resolved_centered = _resolve_photon_moment_options(powers, normal_ordered, centered)
     if cov.ndim == 3:
         cov = cov.unsqueeze(0)
@@ -1563,8 +1568,23 @@ def photon_number_moments_bosonic(
             second = second / total_weight[:, None, None]
             first = first / total_weight[:, None]
         return second, first
-    factorial_orders = _required_factorial_orders(powers, normal_ordered=normal_ordered, centered=resolved_centered)
     out_dtype = cov.dtype
+    real_component = not (weight.is_complex() and bool(weight.imag.any())) and not (
+        mean.is_complex() and bool(mean.imag.any())
+    )
+    if ncomb == 1 and not normal_ordered and real_component:
+        # A single real Gaussian component: the cumulant recurrence avoids combining factorial moments
+        # of order mean**k, which cancel catastrophically for raw and centered moments of bright states.
+        if not bool(torch.isfinite(total_weight).all()):
+            raise ValueError('Moments require a finite state weight')
+        if normalize and bool((total_weight <= 0).any()):
+            raise ValueError('Normalized moments require a positive state weight')
+        mat_a, vec_b = _gaussian_ladder_normal_params(cov, mean.real if mean.is_complex() else mean)
+        result = _gaussian_cumulant_photon_moments(
+            mat_a, vec_b, powers, centered=resolved_centered, out_dtype=out_dtype
+        )
+        return result if normalize else result * total_weight.to(out_dtype)[:, None]
+    factorial_orders = _required_factorial_orders(powers, normal_ordered=normal_ordered, centered=resolved_centered)
     acc_real = torch.float64 if (not normal_ordered and cov.device.type != 'mps') else out_dtype
     acc_complex = torch.complex128 if acc_real == torch.float64 else torch.complex64
     mat_a, vec_b = _gaussian_ladder_normal_params(cov, mean)

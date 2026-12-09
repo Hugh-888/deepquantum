@@ -2984,7 +2984,11 @@ class QumodeCircuit(Operation):
         - ``gaussian``: :math:`O(K^2)` closed-form 2nd-order correlations; exact ladder Wick
           recurrence for arbitrary higher-order ``powers`` without Fock truncation.
         - ``bosonic``: weighted sum over Gaussian components, centered and normalized on the
-          full state.
+          full state. A single real component uses the Gaussian cumulant recurrence. With several
+          components, high-order central moments of bright states whose components have similar
+          mean photon numbers cancel terms of order :math:`\bar n^k` and lose relative accuracy of
+          roughly :math:`\epsilon\,\bar n^k` divided by the moment, where :math:`\epsilon` is the
+          float64 machine epsilon.
         - ``fock`` (``basis=False``): direct diagonal probability contractions up to ``cutoff``.
 
         Two output modes are supported depending on ``powers`` (let :math:`w_0,\dots,w_{K-1}` be
