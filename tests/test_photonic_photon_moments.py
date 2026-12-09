@@ -608,6 +608,55 @@ def test_fock_high_order_overflow_on_zero_probability():
     assert ket.grad is not None and torch.isfinite(ket.grad).all()
 
 
+def _bosonic_cancelling_state(t):
+    # Two components whose weights cancel at t = 0; the weighted variance is t / 4 + t**2 / 2.
+    cov = torch.stack([(1 + t) * torch.eye(2), torch.eye(2)])
+    mean = torch.zeros(2, 2, 1, dtype=torch.cfloat)
+    weight = torch.stack([torch.ones_like(t), t - 1])
+    return [cov[None], mean[None], weight[None]]
+
+
+def test_zero_weight_jvp_with_explicit_powers():
+    def bargmann(t):
+        rho = t * torch.eye(2, dtype=torch.cfloat) / 2
+        state = dq.BargmannState(rho, nmode=1, den_mat=True)
+        return state.photon_number_moments(powers=[(2,)], centered=True, normalize=False).sum()
+
+    def bosonic(t):
+        cir = dq.QumodeCircuit(1, 'vac', backend='bosonic')
+        cir(state=_bosonic_cancelling_state(t))
+        return cir.photon_number_moments(powers=[(2,)], centered=True, normalize=False).sum()
+
+    for fn in (bargmann, bosonic):
+        _, tangent = torch.func.jvp(fn, (torch.tensor(0.0),), (torch.tensor(1.0),))
+        torch.testing.assert_close(tangent, torch.tensor(0.25), msg=fn.__name__)
+
+
+def test_single_gaussian_zero_weight_derivatives_are_linear():
+    # A coherent state with |alpha|^2 = 1 scaled by the weight t has unnormalized variance t.
+    def bargmann(t):
+        rho = dq.BargmannState(t.reshape(1, 1), nmode=1, den_mat=True)
+        cir = dq.QumodeCircuit(1, rho, backend='bargmann', den_mat=True)
+        cir.d(0, 1.0, 0.0)
+        cir()
+        return cir.photon_number_moments(normalize=False)[0].sum()
+
+    def bosonic(t):
+        scale = dqp.hbar / (4 * dqp.kappa**2)  # vacuum variance of each quadrature
+        mean = torch.tensor([[[2.0 * scale**0.5], [0.0]]], dtype=torch.cfloat)
+        cir = dq.QumodeCircuit(1, 'vac', backend='bosonic')
+        cir(state=[(scale * torch.eye(2))[None, None], mean[None], t.reshape(1, 1)])
+        return cir.photon_number_moments(normalize=False)[0].sum()
+
+    for fn in (bargmann, bosonic):
+        _, tangent = torch.func.jvp(fn, (torch.tensor(0.0),), (torch.tensor(1.0),))
+        torch.testing.assert_close(tangent, torch.tensor(1.0), msg=fn.__name__)
+        t = torch.tensor(0.0, requires_grad=True)
+        grad = torch.autograd.grad(fn(t), t)[0]
+        torch.testing.assert_close(grad, torch.tensor(1.0), msg=fn.__name__)
+        torch.testing.assert_close(fn(torch.tensor(0.3)), torch.tensor(0.3), msg=fn.__name__)
+
+
 @pytest.mark.parametrize(
     'diag_probs, expected_var_slope, expected_m4_slope', [([0.0, 1.0], 0.0, 0.0), ([0.5, 0.5], 0.25, 0.0625)]
 )

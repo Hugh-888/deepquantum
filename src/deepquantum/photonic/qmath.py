@@ -1064,7 +1064,7 @@ class _ZeroWeightCentered(torch.autograd.Function):
         active = mask & (grad_out != 0)
         nan = torch.full_like(grad_out, float('nan'))
         grad_y = torch.where(active, nan, grad_out)
-        row_active = active.flatten(1).any(dim=-1)
+        row_active = active.reshape(active.shape[0], -1).any(dim=-1)
         grad_w = torch.where(row_active, torch.full_like(weight, float('nan')), torch.zeros_like(weight))
         return (grad_y, None, None, grad_w, *([None] * ctx.nargs))
 
@@ -1075,7 +1075,8 @@ def _zero_dir_finalize(val_pos: torch.Tensor, dw: torch.Tensor, *dargs: torch.Te
     dw_pos = (dw > 0).reshape(shape)
     zero_tangent = dw == 0
     for da in dargs:
-        zero_tangent = zero_tangent & (da.flatten(1) == 0).all(dim=-1)
+        # Tangents may carry only the batch axis, e.g. aggregated factorial moments of shape (batch,).
+        zero_tangent = zero_tangent & (da.reshape(da.shape[0], -1) == 0).all(dim=-1)
     zero_t = zero_tangent.reshape(shape)
     nan = torch.full_like(val_pos, float('nan'))
     return torch.where(dw_pos, val_pos, torch.where(zero_t, torch.zeros_like(val_pos), nan))
@@ -1518,6 +1519,10 @@ def photon_number_moments_bosonic(
         first = (first_c * weight[..., None]).sum(1).real
         if normal_ordered:
             second = (g2_c * weight[..., None, None]).sum(1).real
+        elif resolved_centered and ncomb == 1:
+            # A single Gaussian component has no conical singularity at zero weight: its unnormalized
+            # covariance is the weight times the component covariance, which is linear in the weight.
+            second = (cov_c * weight[..., None, None]).sum(1).real
         elif resolved_centered:
             denom = torch.where(total_weight == 0, torch.ones_like(total_weight), total_weight)
             mean_norm = first / denom[:, None]

@@ -832,13 +832,17 @@ def _photon_number_moments(
             first = (first_c * coeff[..., None]).sum(1).real
             if normal_ordered:
                 second = (g2_c * coeff[..., None, None]).sum(1).real
+            elif centered and generating.nlin == 1:
+                # A single Gaussian term has no conical singularity at zero weight: its unnormalized
+                # covariance is the weight times the term covariance, which is linear in the weight.
+                second = (cov_c * coeff[..., None, None]).sum(1).real
             elif centered:
                 denom = torch.where(weight_real == 0, torch.ones_like(weight_real), weight_real)
                 mean_norm = first / denom[:, None]
                 diff = first_c - mean_norm[:, None, :]
                 second = ((cov_c + diff.unsqueeze(-1) * diff.unsqueeze(-2)) * coeff[..., None, None]).sum(1).real
                 zero_mask = weight_real == 0
-                if not normalize and generating.nlin > 1 and bool(zero_mask.any()):
+                if not normalize and bool(zero_mask.any()):
 
                     def jvp_bargmann_gauss_2nd(dw: torch.Tensor, dcoeff: torch.Tensor) -> torch.Tensor:
                         dfirst = (first_c * dcoeff[..., None]).sum(1).real
