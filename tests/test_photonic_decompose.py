@@ -365,6 +365,32 @@ def test_clements_phi_first_false_keeps_main_layout(nmode):
         torch.testing.assert_close(cir(data=data)[:, 0].abs().square(), torch.tensor([0.0, 0.0, 1.0, 0.0]))
 
 
+def _unitarity_warnings(unitary):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        dq.UnitaryDecomposer(unitary)
+    return [str(w.message) for w in caught if 'Make sure the input matrix is unitary' in str(w.message)]
+
+
+@pytest.mark.parametrize('dtype', [torch.cfloat, torch.cdouble])
+def test_batched_unitarity_check_per_matrix(dtype):
+    # Review example: one slightly non-unitary matrix among unitary ones must not be averaged away.
+    u = torch.eye(16, dtype=dtype).repeat(8, 1, 1)
+    u[0, 0, 0] = 0.99
+    assert _unitarity_warnings(u[0]) == [
+        'Make sure the input matrix is unitary, in case of an abnormal computation result.'
+    ]
+    messages = _unitarity_warnings(u)
+    assert len(messages) == 1 and '(batch indices 0)' in messages[0]
+
+    # The last matrix of a large batch is still detected, and a unitary batch does not warn.
+    big = torch.eye(16, dtype=dtype).repeat(64, 1, 1)
+    assert not _unitarity_warnings(big)
+    big[-1, 3, 3] = 0.99
+    messages = _unitarity_warnings(big)
+    assert len(messages) == 1 and '(batch indices 63)' in messages[0]
+
+
 def _rotation_3x3(theta):
     c, s = torch.cos(theta), torch.sin(theta)
     z, o = torch.zeros_like(c), torch.ones_like(c)

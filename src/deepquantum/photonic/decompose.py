@@ -323,15 +323,22 @@ class UnitaryDecomposer:
             self.unitary = u_tensor
             n_dim = u_tensor.shape[-1]
             if n_dim > 0:
-                eye = torch.eye(n_dim, dtype=u_tensor.real.dtype, device=u_tensor.device)
-                # Explicit real/imag Gram product avoids PyTorch MPS complex .mH matmul bugs.
-                gram_re = u_tensor.real @ u_tensor.real.mT + u_tensor.imag @ u_tensor.imag.mT
-                gram_im = u_tensor.imag @ u_tensor.real.mT - u_tensor.real @ u_tensor.imag.mT
-                unitary_err = float(torch.hypot(gram_re - eye, gram_im).mean().item())
-                tol = 1e-5 if complex_dtype == torch.complex64 else 1e-6
-                if unitary_err > tol:
+                with torch.no_grad():
+                    eye = torch.eye(n_dim, dtype=u_tensor.real.dtype, device=u_tensor.device)
+                    # Explicit real/imag Gram product avoids PyTorch MPS complex .mH matmul bugs.
+                    gram_re = u_tensor.real @ u_tensor.real.mT + u_tensor.imag @ u_tensor.imag.mT
+                    gram_im = u_tensor.imag @ u_tensor.real.mT - u_tensor.real @ u_tensor.imag.mT
+                    # Average within each matrix only, so unitary entries cannot dilute a non-unitary one.
+                    unitary_err = torch.hypot(gram_re - eye, gram_im).mean(dim=(-2, -1))
+                    tol = 1e-5 if complex_dtype == torch.complex64 else 1e-6
+                    bad = (unitary_err > tol).nonzero().flatten().tolist()
+                if bad:
+                    where = ''
+                    if self._batched:
+                        shown = ', '.join(str(i) for i in bad[:5]) + (', ...' if len(bad) > 5 else '')
+                        where = f' (batch indices {shown})'
                     warnings.warn(
-                        'Make sure the input matrix is unitary, in case of an abnormal computation result.',
+                        f'Make sure the input matrix is unitary{where}, in case of an abnormal computation result.',
                         UserWarning,
                         stacklevel=2,
                     )
