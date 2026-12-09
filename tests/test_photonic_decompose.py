@@ -155,9 +155,81 @@ def test_qumode_circuit_clements_and_gbs_with_torch_unitary():
     cir.clements(u4_t)
     torch.testing.assert_close(cir.get_unitary(), u4_t, atol=1e-11, rtol=1e-11)
 
-    gbs = dq.GaussianBosonSampling(nmode=4, squeezing=[0.3] * 4, unitary=u4)
+    gbs = dq.GaussianBosonSampling(nmode=4, squeezing=[0.3] * 4, unitary=u4_t)
     state = gbs()
     assert len(state) == 2
+
+
+def _assert_same_output(out, ref):
+    if isinstance(ref, dq.BargmannState):
+        out, ref = [out.mat_a, out.vec_b, out.coeff_c], [ref.mat_a, ref.vec_b, ref.coeff_c]
+    if isinstance(ref, dict):
+        assert out.keys() == ref.keys()
+        for key in ref:
+            torch.testing.assert_close(out[key], ref[key], atol=1e-5, rtol=1e-5)
+    elif isinstance(ref, (list, tuple)):
+        for a, b in zip(out, ref, strict=True):
+            torch.testing.assert_close(a, b, atol=1e-5, rtol=1e-5)
+    else:
+        torch.testing.assert_close(out, ref, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ('backend', 'kwargs', 'init_state', 'angle_dtype'),
+    [
+        ('gaussian', {}, 'vac', torch.float32),
+        ('bosonic', {}, 'vac', torch.float32),
+        ('bargmann', {}, 'vac', torch.float32),
+        ('fock', {'basis': False, 'cutoff': 3}, [(1.0, [1, 0, 0])], torch.float32),
+        # A Fock basis state has no floating tensor to match, so the angles keep the unitary precision.
+        ('fock', {'basis': True, 'cutoff': 2}, [1, 0, 0], torch.float64),
+    ],
+)
+def test_clements_with_complex128_unitary_in_default_circuit(backend, kwargs, init_state, angle_dtype):
+    u = torch.tensor(unitary_group.rvs(3, random_state=7), dtype=torch.cdouble)
+
+    def build(add_interferometer):
+        cir = dq.QumodeCircuit(3, init_state, backend=backend, **kwargs)
+        if backend != 'fock':
+            cir.s(0, 0.3)  # a float32 gate before the decomposition
+        add_interferometer(cir)
+        return cir
+
+    cir = build(lambda c: c.clements(u))
+    assert {t.dtype for name, t in cir.named_buffers() if name.startswith('operators')} == {angle_dtype}
+    ref = build(lambda c: c.any(u.to(torch.cfloat if angle_dtype == torch.float32 else torch.cdouble)))
+    _assert_same_output(cir(), ref())
+
+
+def test_gbs_with_complex128_unitary_matches_any():
+    u = torch.tensor(unitary_group.rvs(3, random_state=8), dtype=torch.cdouble)
+    gbs = dq.GaussianBosonSampling(3, [0.1, 0.2, 0.3], u)
+    ref = dq.QumodeCircuit(3, 'vac', backend='gaussian')
+    for i, r in enumerate([0.1, 0.2, 0.3]):
+        ref.s(i, r)
+    ref.any(u.to(torch.cfloat))
+    _assert_same_output(gbs(), ref())
+
+
+@pytest.mark.parametrize('as_numpy', [True, False])
+def test_clements_in_double_circuit_keeps_float64_precision(as_numpy):
+    u = unitary_group.rvs(4, random_state=99)
+    unitary = u if as_numpy else torch.tensor(u, dtype=torch.cdouble)
+    cir = dq.QumodeCircuit(4, 'vac', backend='gaussian').double()
+    cir.clements(unitary)
+    assert {t.dtype for name, t in cir.named_buffers() if name.startswith('operators')} == {torch.float64}
+    torch.testing.assert_close(cir.get_unitary(), torch.tensor(u), atol=1e-11, rtol=1e-11)
+    cir()
+
+
+def test_clements_angle_cast_keeps_gradient():
+    theta = torch.tensor(0.4, dtype=torch.double, requires_grad=True)
+    c, s = torch.cos(theta), torch.sin(theta)
+    u = torch.stack([torch.stack([c, -s]), torch.stack([s, c])]).to(torch.cdouble)
+    cir = dq.QumodeCircuit(2, 'vac', backend='gaussian')
+    cir.clements(u)
+    cir.get_unitary()[0, 1].real.backward()
+    torch.testing.assert_close(theta.grad, -torch.cos(theta.detach()), atol=1e-5, rtol=1e-5)
 
 
 @pytest.mark.parametrize(('method', 'phi_first'), [('cssr', True), ('cssl', False)])
