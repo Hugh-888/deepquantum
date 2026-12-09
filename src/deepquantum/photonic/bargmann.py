@@ -806,8 +806,12 @@ def _photon_number_moments(
 
     .. math::
 
-        \left.\prod_i \frac{\partial^{2k_i} G(s, t)}{\partial s_i^{k_i}\,\partial t_i^{k_i}}\right|_{s=t=0}
+        \left.\left(\prod_i \frac{\partial^{2k_i}}{\partial s_i^{k_i}\,\partial t_i^{k_i}}\right)
+        G(s, t)\right|_{s=t=0}
         = \operatorname{Tr}\!\left[\rho \prod_i (\hat a_i^\dagger)^{k_i} \hat a_i^{k_i}\right].
+
+    The mixed partial derivatives act on the same :math:`G`; the result is the joint moment, not a
+    product of single-mode moments.
     """
     nwire = generating.nfree // 2
     weight_real = weight.real

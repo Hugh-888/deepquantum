@@ -2980,9 +2980,11 @@ class QumodeCircuit(Operation):
         threshold/click counts) from the latest forward state:
 
         - ``bargmann``: exact generating-function derivatives without Fock truncation (supports
-          non-Gaussian states and Bargmann TDM spatial outputs).
-        - ``gaussian``: :math:`O(K^2)` closed-form 2nd-order correlations; exact ladder Wick
-          recurrence for arbitrary higher-order ``powers`` without Fock truncation.
+          non-Gaussian states and Bargmann TDM spatial outputs). A single Gaussian term uses the
+          cumulant recurrence for raw and central ``powers``.
+        - ``gaussian``: :math:`O(K^2)` closed-form 2nd-order correlations. For arbitrary
+          higher-order ``powers``, raw and central moments use an exact cumulant recurrence and
+          normally ordered moments use the ladder Wick recurrence, both without Fock truncation.
         - ``bosonic``: weighted sum over Gaussian components, centered and normalized on the
           full state. A single real component uses the Gaussian cumulant recurrence. With several
           components, high-order central moments of bright states whose components have similar
