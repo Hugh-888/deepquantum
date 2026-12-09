@@ -6,11 +6,19 @@ import torch
 from scipy.stats import unitary_group
 
 import deepquantum as dq
-from deepquantum.photonic.decompose import _VALID_METHODS, _calc_factor_inverse_np
+from deepquantum.photonic.decompose import _VALID_METHODS
+
+# Global phase of the MZI matrix T for each arm configuration (middle two letters of the method).
+_MZI_FACTOR = {
+    'ss': lambda phi, theta: 1j * np.exp(0.5j * theta),
+    'sd': lambda phi, theta: 1j,
+    'ds': lambda phi, theta: 1j * np.exp(-0.5j * phi),
+    'dd': lambda phi, theta: 1j * np.exp(0.5j * (theta - phi)),
+}
 
 
 def _mzi_matrix_np(jj: int, ii: int, phi: float, theta: float, n_dim: int, method: str) -> np.ndarray:
-    factor = _calc_factor_inverse_np(method, phi, theta).conjugate()
+    factor = _MZI_FACTOR[method[1:3]](phi, theta)
     mat = np.eye(n_dim, dtype=np.complex128)
     c = np.cos(theta / 2)
     s = np.sin(theta / 2)
@@ -363,6 +371,23 @@ def test_clements_phi_first_false_keeps_main_layout(nmode):
         data = torch.zeros(16)
         data[4] = torch.pi
         torch.testing.assert_close(cir(data=data)[:, 0].abs().square(), torch.tensor([0.0, 0.0, 1.0, 0.0]))
+
+
+@pytest.mark.parametrize('nmode', [1, 4, 5])
+@pytest.mark.parametrize(('method', 'phi_first'), [('cssr', True), ('cssl', False)])
+@pytest.mark.parametrize('batch', [None, 1, 3])
+def test_dict2data_shapes_dtype_and_reconstruction(nmode, method, phi_first, batch):
+    u = torch.tensor(unitary_group.rvs(nmode, random_state=nmode) if nmode > 1 else [[np.exp(0.7j)]])
+    unitary = u if batch is None else u.repeat(batch, 1, 1)
+    dic_pos = dq.UnitaryDecomposer(unitary, method).decomp()[2]
+    cir = dq.Clements(nmode, [1] + [0] * (nmode - 1), cutoff=2, phi_first=phi_first).double()
+
+    data = cir.dict2data(dic_pos, dtype=torch.double)
+    expected_shape = (nmode**2,) if batch is None else (batch, nmode**2)
+    assert data.shape == expected_shape
+    assert data.dtype == torch.double
+    assert cir.dict2data(dic_pos).dtype == torch.float
+    torch.testing.assert_close(cir(data=data), unitary, atol=1e-10, rtol=1e-10)
 
 
 def _unitarity_warnings(unitary):
