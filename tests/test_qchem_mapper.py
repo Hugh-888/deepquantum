@@ -26,21 +26,13 @@ requires_qchem = pytest.mark.skipif(not HAS_QCHEM, reason="requires the 'deepqua
 
 H2_GEOM = [('H', (0.0, 0.0, 0.0)), ('H', (0.0, 0.0, 0.74))]
 MOLECULES = {
-    'h2': {'geometry': H2_GEOM, 'basis': 'sto-3g', 'multiplicity': 1, 'charge': 0, 'n_electrons': 2},
+    'h2': {'geometry': H2_GEOM, 'basis': 'sto-3g', 'multiplicity': 1},
     'h2_stretched': {
         'geometry': [('H', (0.0, 0.0, 0.0)), ('H', (0.0, 0.0, 3.0))],
         'basis': 'sto-3g',
         'multiplicity': 1,
-        'charge': 0,
-        'n_electrons': 2,
     },
-    'lih': {
-        'geometry': [('Li', (0.0, 0.0, 0.0)), ('H', (0.0, 0.0, 1.5))],
-        'basis': 'sto-3g',
-        'multiplicity': 1,
-        'charge': 0,
-        'n_electrons': 4,
-    },
+    'lih': {'geometry': [('Li', (0.0, 0.0, 0.0)), ('H', (0.0, 0.0, 1.5))], 'basis': 'sto-3g', 'multiplicity': 1},
 }
 
 
@@ -55,8 +47,8 @@ def _mapper_settings(mapper):
         mapper.multiplicity,
         mapper.charge,
         mapper.n_electrons,
-        mapper.occupied_indices,
-        mapper.active_indices,
+        mapper.frozen_orbitals,
+        mapper.active_orbitals,
     )
 
 
@@ -67,7 +59,7 @@ def test_exports():
 
 
 def test_mapper_initialization_validation():
-    mapper = make_mapper(basis=' sto-3g ', occupied_indices=[], active_indices=[0, 1])
+    mapper = make_mapper(basis=' sto-3g ', frozen_orbitals=[], active_orbitals=[0, 1])
     assert mapper.n == 2
     assert mapper.m == 4
     assert _mapper_settings(mapper) == (
@@ -83,29 +75,50 @@ def test_mapper_initialization_validation():
     # 1D NumPy arrays are accepted for coordinates and orbital indices.
     mapper_np = make_mapper(
         geometry=[('H', np.array([0.0, 0.0, 0.0])), ('H', np.array([0.0, 0.0, 0.74]))],
-        occupied_indices=np.array([], dtype=int),
-        active_indices=np.array([0, 1]),
+        frozen_orbitals=np.array([], dtype=int),
+        active_orbitals=np.array([0, 1]),
     )
     assert _mapper_settings(mapper_np) == _mapper_settings(mapper)
 
-    # Omitting active_indices defers active-space size until construct_h_fermion().
+    # Omitting active_orbitals defers active-space size until construct_h_fermion().
     mapper_full = make_mapper()
-    assert mapper_full.occupied_indices == ()
-    assert mapper_full.active_indices is None
+    assert mapper_full.frozen_orbitals == ()
+    assert mapper_full.active_orbitals is None
     assert mapper_full.m is None
 
-    # Required molecular arguments have no defaults.
-    with pytest.raises(TypeError):
-        FermionToBosonMapper()  # type: ignore[call-arg]
+    # charge defaults to 0, and the electron count follows from the atoms and the charge.
+    minimal = FermionToBosonMapper(H2_GEOM, 'sto-3g', multiplicity=1)
+    assert (minimal.charge, minimal.n_electrons, minimal.n) == (0, 2, 2)
+    lih_cation = make_mapper('lih', multiplicity=2, charge=1, frozen_orbitals=[0])
+    assert (lih_cation.n_electrons, lih_cation.n) == (3, 1)
+
+
+@requires_openfermion
+def test_electron_count_matches_openfermion():
+    from openfermion.chem import MolecularData
+    from openfermion.chem.molecular_data import periodic_hash_table
+
+    from deepquantum.qchem.mapper import _ATOMIC_NUMBERS
+
+    # Same element symbols and atomic numbers as OpenFermion, apart from its '?' placeholder.
+    assert {symbol: z for symbol, z in periodic_hash_table.items() if symbol != '?'} == _ATOMIC_NUMBERS
+    for symbol, z in _ATOMIC_NUMBERS.items():
+        geometry = [(symbol, (0.0, 0.0, 0.0)), ('H', (0.0, 0.0, 1.0))]
+        multiplicity = 1 + (z + 1) % 2
+        for charge in (0, 1):
+            mult = multiplicity if charge == 0 else 3 - multiplicity
+            mapper = FermionToBosonMapper(geometry, 'sto-3g', multiplicity=mult, charge=charge)
+            molecule = MolecularData(geometry, 'sto-3g', mult, charge)
+            assert mapper.n_electrons == molecule.n_electrons == z + 1 - charge
 
 
 @pytest.mark.parametrize(
     'name',
-    ['geometry', 'basis', 'multiplicity', 'charge', 'n_electrons', 'occupied_indices', 'active_indices', 'n', 'm'],
+    ['geometry', 'basis', 'multiplicity', 'charge', 'n_electrons', 'frozen_orbitals', 'active_orbitals', 'n', 'm'],
 )
 def test_mapper_settings_are_read_only(name):
     # Settings and the derived n, m cannot drift apart after validation.
-    mapper = make_mapper('lih', occupied_indices=[0], active_indices=[1, 2])
+    mapper = make_mapper('lih', frozen_orbitals=[0], active_orbitals=[1, 2])
     before = (_mapper_settings(mapper), mapper.n, mapper.m)
     with pytest.raises(AttributeError):
         setattr(mapper, name, getattr(mapper, name))
@@ -122,30 +135,32 @@ def test_mapper_settings_are_read_only(name):
         ({'basis': '  '}, 'basis must be a non-empty string'),
         ({'multiplicity': 0}, 'multiplicity must be an integer >= 1'),
         ({'multiplicity': True}, 'multiplicity must be an integer >= 1'),
-        ({'multiplicity': 2}, 'incompatible with n_electrons'),
+        ({'geometry': [('h', (0.0, 0.0, 0.0)), ('H', (0.0, 0.0, 0.74))]}, "Unknown element symbol 'h'"),
+        ({'geometry': [('Xx', (0.0, 0.0, 0.0)), ('H', (0.0, 0.0, 0.74))]}, "Unknown element symbol 'Xx'"),
+        ({'multiplicity': 2}, 'incompatible with the 2 electron'),
         ({'charge': 0.5}, 'charge must be an integer'),
-        ({'n_electrons': -1}, 'n_electrons must be a non-negative integer'),
-        ({'occupied_indices': [-1]}, 'non-negative integers'),
-        ({'occupied_indices': [0, 0]}, 'duplicate orbital indices'),
-        ({'active_indices': [0, 0]}, 'duplicate orbital indices'),
-        ({'occupied_indices': [0], 'active_indices': [0, 1]}, 'disjoint'),
-        ({'occupied_indices': [0, 1], 'active_indices': [2, 3]}, 'active electrons must be non-negative'),
-        ({'active_indices': []}, 'at least one spatial orbital'),
+        ({'charge': 3}, 'charge=3 exceeds the 2 protons'),
+        ({'frozen_orbitals': [-1]}, 'non-negative integers'),
+        ({'frozen_orbitals': [0, 0]}, 'duplicate orbital indices'),
+        ({'active_orbitals': [0, 0]}, 'duplicate orbital indices'),
+        ({'frozen_orbitals': [0], 'active_orbitals': [0, 1]}, 'disjoint'),
+        ({'frozen_orbitals': [0, 1], 'active_orbitals': [2, 3]}, 'freezes 4 electrons, more than the 2'),
+        ({'active_orbitals': []}, 'at least one spatial orbital'),
         # All electrons frozen and no active orbitals left.
-        ({'occupied_indices': [0], 'active_indices': []}, 'at least one spatial orbital'),
-        ({'n_electrons': 4, 'active_indices': [0]}, 'at least the number of active electrons'),
-        ({'occupied_indices': 123}, 'sequence of non-negative integers'),
-        ({'occupied_indices': np.zeros((1, 1), dtype=int)}, 'sequence of non-negative integers'),
+        ({'frozen_orbitals': [0], 'active_orbitals': []}, 'at least one spatial orbital'),
+        ({'charge': -2, 'active_orbitals': [0]}, 'at least the number of active electrons'),
+        ({'frozen_orbitals': 123}, 'sequence of non-negative integers'),
+        ({'frozen_orbitals': np.zeros((1, 1), dtype=int)}, 'sequence of non-negative integers'),
         (
-            {'n_electrons': 4, 'multiplicity': 3, 'occupied_indices': [0, 1], 'active_indices': [2, 3]},
+            {'charge': -2, 'multiplicity': 3, 'frozen_orbitals': [0, 1], 'active_orbitals': [2, 3]},
             'unpaired electron',
         ),
-        ({'multiplicity': 3, 'active_indices': [0]}, 'majority-spin electron'),
+        ({'multiplicity': 3, 'active_orbitals': [0]}, 'majority-spin electron'),
     ],
 )
 def test_mapper_rejects_invalid_inputs(kwargs, match):
     with pytest.raises(ValueError, match=match):
-        make_mapper(**{'occupied_indices': [], 'active_indices': [0, 1], **kwargs})
+        make_mapper(**{'frozen_orbitals': [], 'active_orbitals': [0, 1], **kwargs})
 
 
 def test_fermion_ladder_helpers():
@@ -312,7 +327,7 @@ def test_matrix_truncation_keeps_symmetry_and_error_bound():
 def test_h2_end_to_end_matches_fci_and_dms_reconstruction():
     import openfermion as of
 
-    mapper = make_mapper('h2_stretched', occupied_indices=[], active_indices=[0, 1])
+    mapper = make_mapper('h2_stretched', frozen_orbitals=[], active_orbitals=[0, 1])
     h_f = mapper.construct_h_fermion()
     assert mapper.scf_converged is True
     # Building the Hamiltonian does not run a full-system FCI.
@@ -347,10 +362,10 @@ def test_h2_end_to_end_matches_fci_and_dms_reconstruction():
     with pytest.raises(TypeError):
         len(h_fock)
 
-    # Omitting active_indices uses the full orbital space and gives identical results.
+    # Omitting active_orbitals uses the full orbital space and gives identical results.
     mapper_auto = make_mapper('h2_stretched')
     h_auto = mapper_auto.construct_h_fermion()
-    assert mapper_auto.active_indices == (0, 1)
+    assert mapper_auto.active_orbitals == (0, 1)
     assert mapper_auto.m == 4
     np.testing.assert_allclose(h_auto, h_f, atol=1e-15)
 
@@ -360,7 +375,7 @@ def test_constant_below_openfermion_tolerance_is_kept():
     # At this bond length nuclear repulsion and frozen-core energy almost cancel. OpenFermion
     # drops the 3.9e-9 Hartree constant when building the FermionOperator.
     h2 = [('H', (0.0, 0.0, 0.0)), ('H', (0.0, 0.0, 0.214705986))]
-    mapper = make_mapper(geometry=h2, occupied_indices=[0])
+    mapper = make_mapper(geometry=h2, frozen_orbitals=[0])
     h_f = mapper.construct_h_fermion()
     assert () not in mapper.fermion_op.terms
     assert 0 < abs(mapper.hamiltonian.constant) < 1e-8
@@ -435,7 +450,7 @@ def test_mapping_atol_is_the_only_truncation():
 def test_lih_active_space_and_open_shell_h2_plus():
     import openfermion as of
 
-    lih = make_mapper('lih', occupied_indices=[0], active_indices=[1, 2])
+    lih = make_mapper('lih', frozen_orbitals=[0], active_orbitals=[1, 2])
     h_lih = lih.construct_h_fermion()
     assert h_lih.shape == (6, 6)
     eigs_lih = np.linalg.eigvalsh(h_lih) + lih.constant
@@ -450,7 +465,6 @@ def test_lih_active_space_and_open_shell_h2_plus():
         geometry=[('H', (0.0, 0.0, 0.0)), ('H', (0.0, 0.0, 1.0))],
         multiplicity=2,
         charge=1,
-        n_electrons=1,
     )
     h_h2p = h2p.construct_h_fermion()
     assert h_h2p.shape == (4, 4)
@@ -487,7 +501,7 @@ def test_scf_not_converged_warns(monkeypatch):
         return scf
 
     monkeypatch.setattr(run_module, 'compute_scf', single_cycle_scf)
-    mapper = make_mapper('lih', occupied_indices=[0], active_indices=[1, 2])
+    mapper = make_mapper('lih', frozen_orbitals=[0], active_orbitals=[1, 2])
     with pytest.warns(RuntimeWarning, match='SCF calculation did not converge'):
         mapper.construct_h_fermion()
     assert mapper.scf_converged is False
@@ -500,7 +514,7 @@ def test_fci_energy_targets_requested_spin_and_requires_convergence(monkeypatch)
     # Stretched N2: singlet, triplet, quintet and septet lie within about 5e-5 Hartree, and the
     # unconstrained Davidson solver either does not converge or converges to the triplet.
     n2 = [('N', (0.0, 0.0, 0.0)), ('N', (0.0, 0.0, 3.25))]
-    mapper = FermionToBosonMapper(n2, 'sto-3g', 1, 0, 14, occupied_indices=range(6), active_indices=[6, 7])
+    mapper = FermionToBosonMapper(n2, 'sto-3g', multiplicity=1, frozen_orbitals=range(6), active_orbitals=[6, 7])
     mapper.construct_h_fermion()
 
     real_fci = fci.FCI
@@ -536,14 +550,14 @@ def test_fci_energy_falls_back_to_spin_constraint_only_when_needed(monkeypatch):
     o2 = [('O', (0.0, 0.0, 0.0)), ('O', (0.0, 0.0, 1.21))]
 
     # The triplet ground state of O2 comes straight from the unconstrained solver.
-    triplet = FermionToBosonMapper(o2, 'sto-3g', 3, 0, 16, occupied_indices=range(7), active_indices=[7, 8, 9])
+    triplet = FermionToBosonMapper(o2, 'sto-3g', multiplicity=3, frozen_orbitals=range(7), active_orbitals=[7, 8, 9])
     triplet.construct_h_fermion()
     assert triplet.fci_energy() == pytest.approx(-147.74478939, abs=1e-7)
     assert targets == []
 
     # With multiplicity=1 the unconstrained solver still converges to the triplet (<S^2> = 2),
     # so the singlet is solved again with the spin constraint.
-    singlet = FermionToBosonMapper(o2, 'sto-3g', 1, 0, 16, occupied_indices=range(7), active_indices=[7, 8, 9])
+    singlet = FermionToBosonMapper(o2, 'sto-3g', multiplicity=1, frozen_orbitals=range(7), active_orbitals=[7, 8, 9])
     singlet.construct_h_fermion()
 
     # If the constrained solver also ends in the wrong spin, its energy (which then includes the
@@ -566,20 +580,20 @@ def test_fci_energy_falls_back_to_spin_constraint_only_when_needed(monkeypatch):
 def test_matrix_size_is_checked_before_allocation(monkeypatch):
     import openfermionpyscf
 
-    # With explicit active_indices the size is checked before PySCF runs.
+    # With explicit active_orbitals the size is checked before PySCF runs.
     def fail_run_pyscf(*args, **kwargs):
         raise AssertionError('run_pyscf should not be called')
 
     with monkeypatch.context() as patch:
         patch.setattr(openfermionpyscf, 'run_pyscf', fail_run_pyscf)
-        mapper = make_mapper(occupied_indices=[], active_indices=[0, 1])
+        mapper = make_mapper(frozen_orbitals=[], active_orbitals=[0, 1])
         with pytest.raises(ValueError, match='exceeds max_memory_gib'):
             mapper.construct_h_fermion(max_memory_gib=1e-9)
         assert mapper.h_matrix is None
         with pytest.raises(ValueError, match='max_memory_gib must be a finite non-negative number'):
             mapper.construct_h_fermion(max_memory_gib=-1.0)
 
-    # Without active_indices the active space is only known after SCF, e.g. LiH/cc-pVDZ has a
+    # Without active_orbitals the active space is only known after SCF, e.g. LiH/cc-pVDZ has a
     # 73815-dimensional 4-electron subspace (about 40.6 GiB).
     mapper = make_mapper('lih', basis='cc-pvdz')
     with pytest.raises(ValueError, match='dimension 73815'):
@@ -589,16 +603,12 @@ def test_matrix_size_is_checked_before_allocation(monkeypatch):
 
 @requires_qchem
 def test_construct_h_fermion_runtime_validation():
-    # Mismatched n_electrons vs geometry + charge.
-    with pytest.raises(ValueError, match='does not match the molecule electron count'):
-        make_mapper(n_electrons=4, active_indices=[0, 1]).construct_h_fermion()
-
-    # Out-of-range active_indices for H2/sto-3g (only 2 spatial orbitals: 0, 1).
+    # Out-of-range active_orbitals for H2/sto-3g (only 2 spatial orbitals: 0, 1).
     with pytest.raises(ValueError, match='out of range'):
-        make_mapper(active_indices=[0, 2]).construct_h_fermion()
+        make_mapper(active_orbitals=[0, 2]).construct_h_fermion()
 
     # Freezing every orbital leaves no active space once PySCF reports the orbital count.
-    helium = FermionToBosonMapper([('He', (0.0, 0.0, 0.0))], 'sto-3g', 1, 0, 2, occupied_indices=[0])
+    helium = FermionToBosonMapper([('He', (0.0, 0.0, 0.0))], 'sto-3g', multiplicity=1, frozen_orbitals=[0])
     with pytest.raises(ValueError, match='at least one spatial orbital'):
         helium.construct_h_fermion()
 
@@ -611,7 +621,7 @@ def test_missing_qchem_optional_dependencies_error(monkeypatch):
             raise ImportError(f"No module named '{name}'")
         return real_import(name, *args, **kwargs)
 
-    mapper = make_mapper(active_indices=[0, 1])
+    mapper = make_mapper(active_orbitals=[0, 1])
     monkeypatch.setattr(builtins, '__import__', fake_import)
     with pytest.raises(ImportError, match=r'deepquantum\[qchem\]'):
         mapper.construct_h_fermion()
