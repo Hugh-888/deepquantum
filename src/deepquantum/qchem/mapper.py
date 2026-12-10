@@ -6,8 +6,6 @@ photonic qumode circuits.
 """
 
 import math
-import os
-import tempfile
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -726,29 +724,44 @@ class FermionToBosonMapper:
 
         The molecular settings are read-only, so the result is shared by :meth:`construct_h_fermion`
         and :meth:`fci_energy`. It is stored on ``self.molecule`` and ``self.scf_converged``.
+
+        This follows the SCF part of ``openfermionpyscf.run_pyscf`` but keeps everything in memory:
+        ``run_pyscf`` always calls ``MolecularData.save()``, which first writes a randomly named
+        HDF5 file to the current working directory and so fails when it is not writable. No file is
+        written or read here, and the working directory is never changed.
         """
         if self.molecule is not None:
             return self.molecule
         try:
             from openfermion.chem import MolecularData
-            from openfermionpyscf import run_pyscf
+            from openfermionpyscf import PyscfMolecularData, prepare_pyscf_molecule
+            from openfermionpyscf import _run_pyscf as run_module
         except ImportError as exc:
             raise ImportError(
                 'FermionToBosonMapper requires optional quantum chemistry dependencies. '
                 "Install them with `pip install 'deepquantum[qchem]'`."
             ) from exc
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            molecule = MolecularData(
-                list(self.geometry),
-                self.basis,
-                self.multiplicity,
-                self.charge,
-                filename=os.path.join(tmpdir, 'molecule'),
-            )
-            molecule = run_pyscf(molecule, run_scf=True, run_fci=False)
+        molecule = MolecularData(list(self.geometry), self.basis, self.multiplicity, self.charge)
+        pyscf_molecule = prepare_pyscf_molecule(molecule)
+        molecule.n_orbitals = int(pyscf_molecule.nao_nr())
+        molecule.n_qubits = 2 * molecule.n_orbitals
+        molecule.nuclear_repulsion = float(pyscf_molecule.energy_nuc())
+        scf = run_module.compute_scf(pyscf_molecule)
+        scf.verbose = 0
+        scf.run()
+        molecule.hf_energy = float(scf.e_tot)
+        molecule._pyscf_data = {'mol': pyscf_molecule, 'scf': scf}
+        molecule.canonical_orbitals = scf.mo_coeff.astype(float)
+        molecule.orbital_energies = scf.mo_energy.astype(float)
+        molecule.one_body_integrals, molecule.two_body_integrals = run_module.compute_integrals(pyscf_molecule, scf)
+        molecule.overlap_integrals = scf.get_ovlp()
+        # Same result type as run_pyscf, whose integral properties use the in-memory PySCF data.
+        pyscf_molecular_data = PyscfMolecularData.__new__(PyscfMolecularData)
+        pyscf_molecular_data.__dict__.update(molecule.__dict__)
+        molecule = pyscf_molecular_data
 
-        scf_converged = bool(molecule._pyscf_data['scf'].converged)
+        scf_converged = bool(scf.converged)
         if not scf_converged:
             warnings.warn(
                 f'The PySCF SCF calculation did not converge (E_HF = {molecule.hf_energy:.10g} Hartree); '

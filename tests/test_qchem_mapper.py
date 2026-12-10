@@ -2,6 +2,7 @@ import builtins
 import importlib.util
 import math
 from itertools import combinations
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -424,16 +425,16 @@ def test_constant_below_openfermion_tolerance_is_kept():
 
 @requires_qchem
 def test_mapping_and_fci_energy_can_be_called_on_their_own(monkeypatch):
-    import openfermionpyscf
+    import openfermionpyscf._run_pyscf as run_module
 
-    real_run_pyscf = openfermionpyscf.run_pyscf
+    real_compute_scf = run_module.compute_scf
     scf_runs = []
 
-    def counting_run_pyscf(*args, **kwargs):
+    def counting_compute_scf(*args, **kwargs):
         scf_runs.append(1)
-        return real_run_pyscf(*args, **kwargs)
+        return real_compute_scf(*args, **kwargs)
 
-    monkeypatch.setattr(openfermionpyscf, 'run_pyscf', counting_run_pyscf)
+    monkeypatch.setattr(run_module, 'compute_scf', counting_compute_scf)
     reference = make_mapper()
     reference.construct_h_fermion()
     expected = reference.mapping()
@@ -545,6 +546,58 @@ def test_scf_not_converged_warns(monkeypatch):
 
 
 @requires_qchem
+def test_no_files_are_written_or_read(monkeypatch, tmp_path):
+    import h5py
+    from openfermion.chem import MolecularData
+
+    # OpenFermion's save() writes a temporary HDF5 file to the working directory, and its lazy
+    # properties read arrays back from the file. Neither may happen, so an unwritable working
+    # directory does not matter.
+    def no_file_access(*args, **kwargs):
+        raise AssertionError('no file may be written or read')
+
+    monkeypatch.setattr(MolecularData, 'save', no_file_access)
+    monkeypatch.setattr(MolecularData, 'get_from_file', no_file_access)
+    monkeypatch.setattr(h5py, 'File', no_file_access)
+    monkeypatch.chdir(tmp_path)
+    for multiplicity in (1, 3):
+        mapper = make_mapper('lih', multiplicity=multiplicity, frozen_orbitals=[0], active_orbitals=[1, 2])
+        mapper.fci_energy()
+        mapper.construct_h_fermion()
+        assert len(mapper.mapping().terms) > 0
+    assert list(tmp_path.iterdir()) == []
+    assert Path.cwd() == tmp_path
+
+
+@requires_qchem
+def test_scf_matches_run_pyscf(tmp_path):
+    from openfermion.chem import MolecularData
+    from openfermionpyscf import PyscfMolecularData, run_pyscf
+
+    # The SCF reproduces openfermionpyscf.run_pyscf without its file, within SCF rounding noise
+    # (two run_pyscf calls on LiH already differ by about 1e-14).
+    for name, multiplicity in (('h2', 1), ('h2', 3), ('lih', 1)):
+        mapper = make_mapper(name, multiplicity=multiplicity)
+        ours = mapper._run_scf()
+        ref = run_pyscf(
+            MolecularData(list(mapper.geometry), mapper.basis, multiplicity, 0, filename=str(tmp_path / name)),
+            run_scf=True,
+        )
+        assert type(ours) is PyscfMolecularData
+        assert ours.n_orbitals == ref.n_orbitals
+        assert ours.n_qubits == ref.n_qubits
+        assert ours.nuclear_repulsion == ref.nuclear_repulsion
+        assert ours.hf_energy == pytest.approx(ref.hf_energy, abs=1e-10)
+        np.testing.assert_allclose(ours.orbital_energies, ref.orbital_energies, atol=1e-10)
+        np.testing.assert_allclose(ours.one_body_integrals, ref.one_body_integrals, atol=1e-10)
+        np.testing.assert_allclose(ours.two_body_integrals, ref.two_body_integrals, atol=1e-10)
+        np.testing.assert_allclose(ours.overlap_integrals, ref.overlap_integrals, atol=1e-12)
+        h_ours, h_ref = ours.get_molecular_hamiltonian(), ref.get_molecular_hamiltonian()
+        assert h_ours.constant == pytest.approx(h_ref.constant, abs=1e-12)
+        np.testing.assert_allclose(h_ours.two_body_tensor, h_ref.two_body_tensor, atol=1e-10)
+
+
+@requires_qchem
 def test_fci_energy_targets_requested_spin_and_requires_convergence(monkeypatch):
     from pyscf import fci
 
@@ -615,14 +668,14 @@ def test_fci_energy_falls_back_to_spin_constraint_only_when_needed(monkeypatch):
 
 @requires_qchem
 def test_matrix_size_is_checked_before_allocation(monkeypatch):
-    import openfermionpyscf
+    import openfermionpyscf._run_pyscf as run_module
 
     # With explicit active_orbitals the size is checked before PySCF runs.
-    def fail_run_pyscf(*args, **kwargs):
-        raise AssertionError('run_pyscf should not be called')
+    def fail_compute_scf(*args, **kwargs):
+        raise AssertionError('the SCF should not run')
 
     with monkeypatch.context() as patch:
-        patch.setattr(openfermionpyscf, 'run_pyscf', fail_run_pyscf)
+        patch.setattr(run_module, 'compute_scf', fail_compute_scf)
         mapper = make_mapper(frozen_orbitals=[], active_orbitals=[0, 1])
         with pytest.raises(ValueError, match='exceeds max_memory_gib'):
             mapper.construct_h_fermion(max_memory_gib=1e-9)
