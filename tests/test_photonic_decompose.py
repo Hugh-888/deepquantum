@@ -391,6 +391,95 @@ def test_singular_gradient_warning(method):
     assert not warnings_of(u)
 
 
+# NumPy fast path for single CPU tensors and the PyTorch path for anything differentiable
+
+
+def _unitary_path(t):
+    # Generic 3x3 unitary path without zero entries, so the decomposition is differentiable around t.
+    k = torch.tensor(unitary_group.rvs(3, random_state=31), dtype=torch.cdouble)
+    h = torch.tensor(unitary_group.rvs(3, random_state=32), dtype=torch.cdouble)
+    return k @ torch.linalg.matrix_exp(1j * t * (h + h.mH) / 2)
+
+
+def _angle_sum(t, method='cssr'):
+    # Smooth scalar of the decomposed angles of an unbatched unitary.
+    info = dq.UnitaryDecomposer(_unitary_path(t), method).decomp()[0]
+    return (
+        sum(torch.sin(phi) + torch.cos(theta) for _, _, phi, theta in info['MZI_list'])
+        + torch.sin(info['phase_angle']).sum()
+    )
+
+
+@pytest.fixture
+def numpy_path_calls(monkeypatch):
+    from deepquantum.photonic import decompose
+
+    calls = []
+
+    class CountingNumpyWork(decompose._NumpyWork):
+        def __init__(self, *args, **kwargs):
+            calls.append(1)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(decompose, '_NumpyWork', CountingNumpyWork)
+    return calls
+
+
+@pytest.mark.parametrize('dtype', [torch.cdouble, torch.cfloat])
+@pytest.mark.parametrize('batched', [False, True])
+def test_single_cpu_tensor_without_derivatives_uses_numpy_path(numpy_path_calls, dtype, batched):
+    u = torch.tensor(unitary_group.rvs(5, random_state=33), dtype=dtype)
+    u = u[None] if batched else u
+    fast = dq.UnitaryDecomposer(u, 'cssl').decomp()
+    assert numpy_path_calls == [1]
+    reference = dq.UnitaryDecomposer(u.clone().requires_grad_(), 'cssl').decomp()  # PyTorch path
+    assert numpy_path_calls == [1]
+    for key in fast[2]:
+        assert fast[2][key].shape == reference[2][key].shape and fast[2][key].dtype == reference[2][key].dtype
+        tol = 1e-12 if dtype == torch.cdouble else 1e-4
+        torch.testing.assert_close(fast[2][key], reference[2][key].detach(), atol=tol, rtol=0)
+
+
+def test_differentiable_inputs_use_pytorch_path(numpy_path_calls):
+    t = torch.tensor(0.3, dtype=torch.double)
+    # Reverse mode, torch.func transforms and forward-mode dual tensors all keep the PyTorch path.
+    _angle_sum(t.clone().requires_grad_()).backward()
+    torch.func.grad(_angle_sum)(t)
+    torch.func.jacrev(_angle_sum)(t)
+    torch.func.jvp(_angle_sum, (t,), (torch.ones_like(t),))
+    import torch.autograd.forward_ad as fwad
+
+    with fwad.dual_level():
+        fwad.unpack_dual(_angle_sum(fwad.make_dual(t, torch.ones_like(t))))
+    assert not numpy_path_calls
+    # A batch of more than one stays on the PyTorch path as well.
+    dq.UnitaryDecomposer(_unitary_path(t).repeat(2, 1, 1), 'cssr').decomp()
+    assert not numpy_path_calls
+
+
+@pytest.mark.parametrize('method', ['cssr', 'cssl', 'rddl'])
+def test_gradients_of_single_tensor_through_all_ad_modes(method):
+    import torch.autograd.forward_ad as fwad
+
+    t = torch.tensor(0.3, dtype=torch.double)
+    h = 1e-6
+    expected = (_angle_sum(t + h, method) - _angle_sum(t - h, method)) / (2 * h)
+
+    t_grad = t.clone().requires_grad_()
+    _angle_sum(t_grad, method).backward()
+    with fwad.dual_level():
+        dual = fwad.unpack_dual(_angle_sum(fwad.make_dual(t, torch.ones_like(t)), method)).tangent
+    results = {
+        'backward': t_grad.grad,
+        'func.grad': torch.func.grad(lambda x: _angle_sum(x, method))(t),
+        'func.jacrev': torch.func.jacrev(lambda x: _angle_sum(x, method))(t),
+        'func.jvp': torch.func.jvp(lambda x: _angle_sum(x, method), (t,), (torch.ones_like(t),))[1],
+        'forward_ad': dual,
+    }
+    for name, value in results.items():
+        torch.testing.assert_close(value, expected, atol=1e-6, rtol=1e-6, msg=name)
+
+
 # Input checks and resources
 
 

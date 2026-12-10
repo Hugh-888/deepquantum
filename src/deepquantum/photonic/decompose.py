@@ -1,5 +1,7 @@
 """Decompose the unitary matrix"""
 
+import cmath
+import math
 import warnings
 from collections import defaultdict
 from collections.abc import Callable
@@ -37,75 +39,51 @@ def _get_periods(method: str) -> tuple[float, float]:
     return 2 * np.pi, 2 * np.pi
 
 
-def _period_cut(input_angle: torch.Tensor, period: float = 2 * np.pi) -> torch.Tensor:
-    """Wrap an angle into ``[0, period)``."""
-    return torch.remainder(input_angle, period)
+def _period_cut(input_angle: Any, period: float = 2 * np.pi) -> Any:
+    """Wrap an angle (Python float, NumPy array or PyTorch tensor) into ``[0, period)``."""
+    if isinstance(input_angle, torch.Tensor):
+        return torch.remainder(input_angle, period)
+    if isinstance(input_angle, np.ndarray):
+        return input_angle - np.floor(input_angle / period) * period
+    return float(input_angle - math.floor(input_angle / period) * period)
 
 
-def _calc_factor_inverse(method: str, phi: torch.Tensor, theta: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """Compute the global phase prefactor of ``T^{-1}``."""
+def _calc_factor_inverse(method: str, phi: Any, theta: Any) -> Any:
+    """Compute the global phase prefactor of ``T^{-1}`` for float or tensor angles."""
+    exp = torch.exp if isinstance(theta, torch.Tensor) else cmath.exp
     if 'sd' in method:
-        return torch.full_like(theta, -1j, dtype=dtype)
+        return -1j
     if 'ss' in method:
-        return (-1j * torch.exp(-0.5j * theta)).to(dtype)
+        return -1j * exp(-0.5j * theta)
     if 'dd' in method:
-        return (-1j * torch.exp(-0.5j * (theta - phi))).to(dtype)
+        return -1j * exp(-0.5j * (theta - phi))
     if 'ds' in method:
-        return (-1j * torch.exp(0.5j * phi)).to(dtype)
+        return -1j * exp(0.5j * phi)
     raise ValueError(f'Unsupported decomposition method {method!r}.')
 
 
-def _mzi_block(
-    phi: torch.Tensor, theta: torch.Tensor, method: str, dtype: torch.dtype, *, inverse: bool, transpose: bool
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+def _mzi_block(phi: Any, theta: Any, method: str, *, inverse: bool, transpose: bool) -> tuple[Any, Any, Any, Any]:
     """Return the 2x2 block ``(m00, m01, m10, m11)`` of ``T = T_r^{(-1)}[^T]`` on its mode pair."""
-    factor = _calc_factor_inverse(method, phi, theta, dtype)
+    if isinstance(theta, torch.Tensor):
+        cos, sin, exp = torch.cos, torch.sin, torch.exp
+    else:
+        cos, sin, exp = math.cos, math.sin, cmath.exp
+    factor = _calc_factor_inverse(method, phi, theta)
     if not inverse:
-        factor = factor.conj()
-    c = torch.cos(theta / 2)
-    s = torch.sin(theta / 2)
+        factor = factor.conj() if isinstance(factor, torch.Tensor) else factor.conjugate()
+    c = cos(theta / 2)
+    s = sin(theta / 2)
     if inverse:
-        ep = torch.exp(-1j * phi)
+        ep = exp(-1j * phi)
         m00, m01 = factor * ep * s, factor * ep * c
         m10, m11 = factor * c, -factor * s
     else:
-        ep = torch.exp(1j * phi)
+        ep = exp(1j * phi)
         m00, m01 = factor * ep * s, factor * c
         m10, m11 = factor * ep * c, -factor * s
     if transpose:  # T_l = T_r^T
         m01, m10 = m10, m01
     return m00, m01, m10, m11
-
-
-def _rotate_rows(
-    row0: torch.Tensor, row1: torch.Tensor, block: tuple[torch.Tensor, ...]
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return rows ``(r0, r1)`` of ``T @ unitary`` from rows ``(r0, r1)`` of ``unitary``, each of shape (batch, N)."""
-    m00, m01, m10, m11 = block
-    return (
-        m00.unsqueeze(-1) * row0 + m01.unsqueeze(-1) * row1,
-        m10.unsqueeze(-1) * row0 + m11.unsqueeze(-1) * row1,
-    )
-
-
-def _rotate_cols(
-    col0: torch.Tensor, col1: torch.Tensor, block: tuple[torch.Tensor, ...]
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return columns ``(c0, c1)`` of ``unitary @ T`` from columns ``(c0, c1)`` of ``unitary``, each (batch, N)."""
-    m00, m01, m10, m11 = block
-    return (
-        col0 * m00.unsqueeze(-1) + col1 * m10.unsqueeze(-1),
-        col0 * m01.unsqueeze(-1) + col1 * m11.unsqueeze(-1),
-    )
-
-
-def _ratio_phase(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """Return a complex number with the phase of ``a / b`` (or of ``a`` when ``b == 0``), without dividing.
-
-    MZI phases are principal values of ``angle(+-ratio)`` with ``ratio = a / b``. Keeping that branch matters
-    for methods whose phase period is ``4 * pi``, where ``phi`` and ``phi + 2 * pi`` are different settings.
-    """
-    return torch.where(b == 0, a, a * b.conj())
 
 
 def _track_singular_pair(singular: torch.Tensor | None, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor | None:
@@ -153,12 +131,127 @@ def _clements_diagonal_transform(phi: Any, theta: Any, a1: Any, a2: Any, method:
     return phi_, theta_, b1, b2
 
 
+class _NumpyWork:
+    """Single complex128 matrix eliminated in place with Python scalar angles.
+
+    Each step costs a few scalar operations and two vectorized row or column updates, which is much
+    cheaper than dispatching tensor operations on a batch of one.
+    """
+
+    def __init__(self, unitary: np.ndarray, transpose: bool) -> None:
+        self.work = np.array(unitary.T if transpose else unitary, dtype=np.complex128, copy=True)
+        self.n = self.work.shape[-1]
+        self.singular = None
+
+    def split(self, axis: str) -> None:
+        """No-op: the matrix is updated in place."""
+
+    def join(self) -> None:
+        """No-op: the matrix is updated in place."""
+
+    def entry(self, row: int, col: int) -> complex:
+        return complex(self.work[row, col])
+
+    def angles(self, a: complex, b: complex, *, negate_ratio: bool, negate_phase: bool) -> tuple[float, float]:
+        """Return ``(phi, theta)`` with ``phi = +-angle(+-a / b)`` and ``theta = 2 * atan2(|a|, |b|)``."""
+        q = a if b == 0 else a * b.conjugate()  # phase of a / b without dividing
+        phase = cmath.phase(-q if negate_ratio else q)
+        return (-phase if negate_phase else phase), 2 * math.atan2(abs(a), abs(b))
+
+    def rotate(
+        self, axis: str, i0: int, i1: int, phi: float, theta: float, method: str, *, inverse: bool, transpose: bool
+    ) -> None:
+        """Apply ``T @ U`` on rows or ``U @ T`` on columns ``(i0, i1)``."""
+        m00, m01, m10, m11 = _mzi_block(phi, theta, method, inverse=inverse, transpose=transpose)
+        if axis == 'rows':
+            row0, row1 = self.work[i0].copy(), self.work[i1].copy()
+            self.work[i0] = m00 * row0 + m01 * row1
+            self.work[i1] = m10 * row0 + m11 * row1
+        else:
+            col0, col1 = self.work[:, i0].copy(), self.work[:, i1].copy()
+            self.work[:, i0] = col0 * m00 + col1 * m10
+            self.work[:, i1] = col0 * m01 + col1 * m11
+
+    def diagonal_phases(self) -> list[float]:
+        return [float(phase) for phase in np.angle(np.diag(self.work))]
+
+    @staticmethod
+    def phase_array(phases: list[Any]) -> np.ndarray:
+        return np.array(phases, dtype=np.float64)
+
+
+class _TorchWork:
+    """Batch of tensor matrices eliminated by replacing two rows or columns per step.
+
+    Each anti-diagonal only mixes rows or only columns, so the matrix is split into rows or columns once,
+    each step replaces two of them in O(batch * N), and autograd keeps one full matrix per split.
+    """
+
+    def __init__(self, unitary: torch.Tensor, transpose: bool) -> None:
+        self.matrix = unitary.mT if transpose else unitary
+        self.n = self.matrix.shape[-1]
+        self.parts: list[torch.Tensor] = []
+        self.axis = ''
+        self.track = unitary.requires_grad and torch.is_grad_enabled()
+        self.singular: torch.Tensor | None = None
+
+    def split(self, axis: str) -> None:
+        self.axis = axis
+        self.parts = list(self.matrix.unbind(-2 if axis == 'rows' else -1))
+
+    def join(self) -> None:
+        self.matrix = torch.stack(self.parts, dim=-2 if self.axis == 'rows' else -1)
+        self.parts = []
+
+    def entry(self, row: int, col: int) -> torch.Tensor:
+        return self.parts[row][:, col] if self.axis == 'rows' else self.parts[col][:, row]
+
+    def angles(
+        self, a: torch.Tensor, b: torch.Tensor, *, negate_ratio: bool, negate_phase: bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ``(phi, theta)`` with ``phi = +-angle(+-a / b)`` and ``theta = 2 * atan2(|a|, |b|)``."""
+        if self.track:
+            self.singular = _track_singular_pair(self.singular, a, b)
+        q = torch.where(b == 0, a, a * b.conj())  # phase of a / b without dividing
+        phase = torch.angle(-q if negate_ratio else q)
+        return (-phase if negate_phase else phase), 2 * torch.atan2(a.abs(), b.abs())
+
+    def rotate(
+        self,
+        axis: str,
+        i0: int,
+        i1: int,
+        phi: torch.Tensor,
+        theta: torch.Tensor,
+        method: str,
+        *,
+        inverse: bool,
+        transpose: bool,
+    ) -> None:
+        """Apply ``T @ U`` on rows or ``U @ T`` on columns ``(i0, i1)``."""
+        block = _mzi_block(phi, theta, method, inverse=inverse, transpose=transpose)
+        m00, m01, m10, m11 = (m.unsqueeze(-1) for m in block)
+        p0, p1 = self.parts[i0], self.parts[i1]
+        if axis == 'rows':
+            self.parts[i0], self.parts[i1] = m00 * p0 + m01 * p1, m10 * p0 + m11 * p1
+        else:
+            self.parts[i0], self.parts[i1] = p0 * m00 + p1 * m10, p0 * m01 + p1 * m11
+
+    def diagonal_phases(self) -> list[torch.Tensor]:
+        return list(torch.angle(torch.diagonal(self.matrix, dim1=-2, dim2=-1)).unbind(-1))
+
+    @staticmethod
+    def phase_array(phases: list[Any]) -> torch.Tensor:
+        return torch.stack(phases, dim=-1)
+
+
 class UnitaryDecomposer:
     """Decompose a unitary matrix (or batch of unitary matrices) into the Clements or Reck architecture.
 
     Supports both NumPy arrays of shape ``(N, N)`` and PyTorch tensors of shape ``(N, N)`` or
-    ``(batch, N, N)`` across CPU, CUDA, and MPS devices. NumPy inputs are decomposed by the same PyTorch
-    implementation in ``complex128`` and returned as Python floats and NumPy arrays.
+    ``(batch, N, N)`` across CPU, CUDA, and MPS devices. NumPy inputs, and single CPU tensors that need no
+    derivatives, are eliminated in place with scalar angles in ``complex128``; other tensors use a batched
+    PyTorch elimination that supports autograd and forward-mode differentiation.
 
     For right-ordered methods (ending in ``'r'``), the decomposed parameters satisfy
     ``U = D @ T_r(M_K) @ ... @ T_r(M_1)``. For left-ordered methods (ending in ``'l'``), they
@@ -193,7 +286,13 @@ class UnitaryDecomposer:
             if unitary.ndim != 2 or unitary.shape[0] != unitary.shape[1]:
                 raise TypeError('The matrix to be decomposed must be a 2D square matrix.')
             self.unitary: np.ndarray | torch.Tensor = np.array(unitary, dtype=np.complex128, copy=True)
-            tensor = torch.from_numpy(self.unitary).unsqueeze(0)
+            n_dim = self.unitary.shape[0]
+            if n_dim > 0 and np.abs(self.unitary @ self.unitary.conj().T - np.eye(n_dim)).mean() > 1e-6:
+                warnings.warn(
+                    'Make sure the input matrix is unitary, in case of an abnormal computation result.',
+                    UserWarning,
+                    stacklevel=2,
+                )
         elif isinstance(unitary, torch.Tensor):
             if unitary.ndim not in (2, 3) or unitary.shape[-1] != unitary.shape[-2]:
                 raise TypeError('The tensor to be decomposed must have shape (N, N) or (batch, N, N).')
@@ -203,10 +302,9 @@ class UnitaryDecomposer:
             if not self._batched:
                 tensor = tensor.unsqueeze(0)
             self.unitary = tensor
+            self._check_unitary(tensor)
         else:
             raise TypeError('The matrix to be decomposed must be in the type of numpy array or torch tensor.')
-        self._tensor = tensor
-        self._check_unitary(tensor)
         self.method = method
 
     def _check_unitary(self, tensor: torch.Tensor) -> None:
@@ -214,15 +312,21 @@ class UnitaryDecomposer:
         n_dim = tensor.shape[-1]
         if n_dim == 0:
             return
-        with torch.no_grad():
-            eye = torch.eye(n_dim, dtype=tensor.real.dtype, device=tensor.device)
-            # Explicit real/imag Gram product avoids PyTorch MPS complex .mH matmul bugs.
-            gram_re = tensor.real @ tensor.real.mT + tensor.imag @ tensor.imag.mT
-            gram_im = tensor.imag @ tensor.real.mT - tensor.real @ tensor.imag.mT
-            # Average within each matrix only, so unitary entries cannot dilute a non-unitary one.
-            unitary_err = torch.hypot(gram_re - eye, gram_im).mean(dim=(-2, -1))
-            tol = 1e-5 if tensor.dtype == torch.complex64 else 1e-6
-            bad = (unitary_err > tol).nonzero().flatten().tolist()
+        tol = 1e-5 if tensor.dtype == torch.complex64 else 1e-6
+        # Average within each matrix only, so unitary entries cannot dilute a non-unitary one.
+        if tensor.device.type == 'cpu' and not torch._C._functorch.is_functorch_wrapped_tensor(tensor):
+            # NumPy avoids the dispatch overhead of many small tensor operations on the CPU.
+            array = tensor.detach().resolve_conj().resolve_neg().numpy()
+            unitary_err = np.abs(array @ array.conj().swapaxes(-2, -1) - np.eye(n_dim)).mean(axis=(-2, -1))
+            bad = np.flatnonzero(unitary_err > tol).tolist()
+        else:
+            with torch.no_grad():
+                eye = torch.eye(n_dim, dtype=tensor.real.dtype, device=tensor.device)
+                # Explicit real/imag Gram product avoids PyTorch MPS complex .mH matmul bugs.
+                gram_re = tensor.real @ tensor.real.mT + tensor.imag @ tensor.imag.mT
+                gram_im = tensor.imag @ tensor.real.mT - tensor.real @ tensor.imag.mT
+                unitary_err = torch.hypot(gram_re - eye, gram_im).mean(dim=(-2, -1))
+                bad = (unitary_err > tol).nonzero().flatten().tolist()
         if bad:
             where = ''
             if self._batched:
@@ -233,6 +337,24 @@ class UnitaryDecomposer:
                 UserWarning,
                 stacklevel=3,
             )
+
+    def _needs_tensor_path(self) -> bool:
+        """Whether a tensor input must keep the batched PyTorch elimination.
+
+        A batch of one on the CPU that carries no derivative information gives the same angles faster on the
+        in-place NumPy path. Anything that may be differentiated (``requires_grad`` under grad mode,
+        ``torch.func`` transforms or forward-mode dual tensors), larger batches and other devices stay on
+        the PyTorch path.
+        """
+        tensor = self.unitary
+        assert isinstance(tensor, torch.Tensor)
+        if tensor.shape[0] != 1 or tensor.device.type != 'cpu' or type(tensor) is not torch.Tensor:
+            return True
+        if tensor.requires_grad and torch.is_grad_enabled():
+            return True
+        if torch._C._functorch.is_functorch_wrapped_tensor(tensor):
+            return True
+        return torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
 
     def decomp(
         self,
@@ -261,120 +383,141 @@ class UnitaryDecomposer:
         method = self.method
         if method not in _VALID_METHODS:
             raise LookupError(f'Unsupported decomposition method {method!r}; expected one of {_VALID_METHODS}.')
-        info = self._decomp_c(self._tensor) if method[0] == 'c' else self._decomp_r(self._tensor)
+        transpose = method[0] == 'r' and method[-1] == 'l'
+        # Called directly here so that the singular-gradient warning points at the caller of decomp().
+        eliminate = self._decomp_c if method[0] == 'c' else self._decomp_r
         if not self._is_torch:
-            info = self._convert_info(info, lambda t: float(t.squeeze(0)), lambda t: t.squeeze(0).numpy())
-        elif not self._batched:
-            info = self._convert_info(info, lambda t: t.squeeze(0), lambda t: t.squeeze(0))
+            assert isinstance(self.unitary, np.ndarray)
+            info = eliminate(_NumpyWork(self.unitary, transpose))
+        elif not self._needs_tensor_path():
+            assert isinstance(self.unitary, torch.Tensor)
+            matrix = self.unitary[0].detach().resolve_conj().resolve_neg().numpy()
+            info = eliminate(_NumpyWork(matrix, transpose))
+            dic_mzi = self.sort_mzi(info)
+            return self._floats_to_tensors(info, dic_mzi, self.ps_pos(dic_mzi, info['phase_angle']))
+        else:
+            assert isinstance(self.unitary, torch.Tensor)
+            info = eliminate(_TorchWork(self.unitary, transpose))
+            if not self._batched:
+                info = self._convert_info(info, lambda t: t.squeeze(0), lambda t: t.squeeze(0))
         dic_mzi = self.sort_mzi(info)
         dic_pos = self.ps_pos(dic_mzi, info['phase_angle'])
         return info, dic_mzi, dic_pos
 
-    def _decomp_r(self, unitary: torch.Tensor) -> dict[str, Any]:
-        """Decompose a batch of unitaries using the Reck structure.
-
-        Every step mixes two columns, so the columns are kept in a list and each step replaces two of them,
-        which costs O(batch * N) instead of copying the whole matrix.
-        """
+    def _decomp_r(self, work: _NumpyWork | _TorchWork) -> dict[str, Any]:
+        """Decompose using the Reck structure; every step mixes two columns."""
         method = self.method
-        work = unitary.mT if method[-1] == 'l' else unitary
-        n_dim = work.shape[-1]
+        n_dim = work.n
         info: dict[str, Any] = {'N': n_dim, 'method': method, 'MZI_list': []}
         period_theta, period_phi = _get_periods(method)
-        track = unitary.requires_grad and torch.is_grad_enabled()
-        singular = None
-        cols = list(work.unbind(-1))
+        work.split('cols')
         for i in range(n_dim):
             ii = n_dim - 1 - i
             for jj in range(ii)[::-1]:
-                a = cols[ii][:, ii]
-                b = cols[jj][:, ii]
-                if track:
-                    singular = _track_singular_pair(singular, a, b)
-                theta = 2 * torch.atan2(a.abs(), b.abs())
-                phi = -torch.angle(-_ratio_phase(a, b))
-                block = _mzi_block(phi, theta, method, work.dtype, inverse=True, transpose=False)
-                cols[jj], cols[ii] = _rotate_cols(cols[jj], cols[ii], block)
+                a = work.entry(ii, ii)
+                b = work.entry(ii, jj)
+                phi, theta = work.angles(a, b, negate_ratio=True, negate_phase=True)
+                work.rotate('cols', jj, ii, phi, theta, method, inverse=True, transpose=False)
                 info['MZI_list'].append([jj, ii, _period_cut(phi, period_phi), _period_cut(theta, period_theta)])
-        work = torch.stack(cols, dim=-1)
-        info['phase_angle'] = _period_cut(torch.angle(torch.diagonal(work, dim1=-2, dim2=-1)), 2 * torch.pi)
-        _warn_singular_gradient(singular)
+        work.join()
+        info['phase_angle'] = _period_cut(work.phase_array(work.diagonal_phases()), 2 * np.pi)
+        _warn_singular_gradient(work.singular)
         return info
 
-    def _decomp_c(self, unitary: torch.Tensor) -> dict[str, Any]:
-        """Decompose a batch of unitaries using the Clements structure.
+    def _decomp_c(self, work: _NumpyWork | _TorchWork) -> dict[str, Any]:
+        """Decompose using the Clements structure.
 
         Odd anti-diagonals are eliminated from the left (rows) and even ones from the right (columns), with
         ``T_r`` for right-ordered and ``T_l = T_r^T`` for left-ordered methods. The MZIs on the far side of the
         phase layer are then moved through it, which gives the same mesh as the ``Clements`` circuit.
-
-        Each anti-diagonal only mixes rows or only columns, so the matrix is split into rows or columns once
-        per anti-diagonal and each step replaces two of them. A step costs O(batch * N) and autograd keeps
-        one full matrix per anti-diagonal.
         """
         method = self.method
         left_mode = method[-1] == 'l'
-        work = unitary
-        n_dim = work.shape[-1]
+        n_dim = work.n
         info: dict[str, Any] = {'N': n_dim, 'method': method, 'MZI_list': [], 'right': [], 'left': []}
         period_theta, period_phi = _get_periods(method)
-        track = unitary.requires_grad and torch.is_grad_enabled()
-        singular = None
         for i in range(n_dim - 1):
             if i % 2:
-                rows = list(work.unbind(-2))
+                work.split('rows')
                 for j in range(i + 1):
                     jj = j
                     ii = n_dim - 1 - i + j
-                    a = rows[ii - 1][:, jj]
-                    b = rows[ii][:, jj]
-                    if track:
-                        singular = _track_singular_pair(singular, a, b)
-                    theta = 2 * torch.atan2(a.abs(), b.abs())
-                    phase = torch.angle(_ratio_phase(a, b))
-                    phi = phase if left_mode else -phase
+                    a = work.entry(ii - 1, jj)
+                    b = work.entry(ii, jj)
+                    phi, theta = work.angles(a, b, negate_ratio=False, negate_phase=not left_mode)
                     # T_r @ U for right-ordered methods, T_l^{-1} @ U for left-ordered ones
-                    block = _mzi_block(phi, theta, method, work.dtype, inverse=left_mode, transpose=left_mode)
-                    rows[ii - 1], rows[ii] = _rotate_rows(rows[ii - 1], rows[ii], block)
+                    work.rotate('rows', ii - 1, ii, phi, theta, method, inverse=left_mode, transpose=left_mode)
                     info['left'].append([ii - 1, ii, phi, theta])
-                work = torch.stack(rows, dim=-2)
             else:
-                cols = list(work.unbind(-1))
+                work.split('cols')
                 for j in range(i + 1)[::-1]:
                     jj = j
                     ii = n_dim - 1 - i + j
-                    a = cols[jj + 1][:, ii]
-                    b = cols[jj][:, ii]
-                    if track:
-                        singular = _track_singular_pair(singular, a, b)
-                    theta = 2 * torch.atan2(a.abs(), b.abs())
-                    phase = torch.angle(-_ratio_phase(a, b))
-                    phi = phase if left_mode else -phase
+                    a = work.entry(ii, jj + 1)
+                    b = work.entry(ii, jj)
+                    phi, theta = work.angles(a, b, negate_ratio=True, negate_phase=not left_mode)
                     # U @ T_r^{-1} for right-ordered methods, U @ T_l for left-ordered ones
-                    block = _mzi_block(phi, theta, method, work.dtype, inverse=not left_mode, transpose=left_mode)
-                    cols[jj], cols[jj + 1] = _rotate_cols(cols[jj], cols[jj + 1], block)
+                    work.rotate('cols', jj, jj + 1, phi, theta, method, inverse=not left_mode, transpose=left_mode)
                     info['right'].append([jj, jj + 1, phi, theta])
-                work = torch.stack(cols, dim=-1)
-        _warn_singular_gradient(singular)
-        phase_angle = torch.angle(torch.diagonal(work, dim1=-2, dim2=-1))
-        info['phase_angle_ori'] = phase_angle
+            work.join()
+        _warn_singular_gradient(work.singular)
+        phase_list = work.diagonal_phases()
+        info['phase_angle_ori'] = work.phase_array(phase_list)
         kept, moved = (info['left'], info['right']) if left_mode else (info['right'], info['left'])
         for entry in kept:
             entry[2] = _period_cut(entry[2], period_phi)
             entry[3] = _period_cut(entry[3], period_theta)
             info['MZI_list'].append(entry)
-        phase_list = list(phase_angle.unbind(dim=-1))
         for jj, ii, phi, theta in reversed(moved):
             phi_, theta_, phase_list[jj], phase_list[ii] = _clements_diagonal_transform(
                 phi, theta, phase_list[jj], phase_list[ii], method
             )
             info['MZI_list'].append([jj, ii, _period_cut(phi_, period_phi), _period_cut(theta_, period_theta)])
-        info['phase_angle'] = _period_cut(torch.stack(phase_list, dim=-1), 2 * torch.pi)
+        info['phase_angle'] = _period_cut(work.phase_array(phase_list), 2 * np.pi)
         return info
+
+    def _floats_to_tensors(
+        self,
+        info: dict[str, Any],
+        dic_mzi: dict[tuple[int, int], list[Any]],
+        dic_pos: dict[tuple[int, int], Any] | None,
+    ) -> tuple[dict[str, Any], dict[tuple[int, int], list[Any]], dict[tuple[int, int], Any] | None]:
+        """Convert float outputs of the NumPy path to the tensor layout of the PyTorch path in one conversion.
+
+        Angles get the real dtype of the input and shape ``()``, or ``(1,)`` for a batch of one; ``dic_mzi`` items
+        get a trailing axis of size 2. All values are views of a single tensor instead of one tensor per angle.
+        """
+        assert isinstance(self.unitary, torch.Tensor)
+        dtype = self.unitary.real.dtype
+        lead = (1,) if self._batched else ()
+        lists = [key for key in ('MZI_list', 'right', 'left') if key in info]
+        # Clements entries kept on their side of the phase layer appear in two lists; convert each object once.
+        entries = {id(entry): entry for key in lists for entry in info[key]}
+        angles = [angle for entry in entries.values() for angle in entry[2:]]
+        pairs = [angle for items in dic_mzi.values() for item in items for angle in item]
+        positions = [] if dic_pos is None else list(dic_pos.values())
+        flat = torch.tensor(angles + pairs + positions, dtype=dtype)
+        n_angle, n_pair = len(angles), len(pairs)
+        angle_views = iter(flat[:n_angle].view(-1, *lead).unbind(0))
+        pair_views = iter(flat[n_angle : n_angle + n_pair].view(-1, *lead, 2).unbind(0))
+        position_views = flat[n_angle + n_pair :].view(-1, *lead).unbind(0)
+
+        views = {key: (next(angle_views), next(angle_views)) for key in entries}
+        converted: dict[str, Any] = {'N': info['N'], 'method': info['method']}
+        for key in lists:
+            converted[key] = [[entry[0], entry[1], *views[id(entry)]] for entry in info[key]]
+        for key in ('phase_angle', 'phase_angle_ori'):
+            if key in info:
+                converted[key] = torch.from_numpy(info[key]).to(dtype).reshape(*lead, -1)
+        tensor_mzi: dict[tuple[int, int], list[Any]] = defaultdict(list)
+        for key, items in dic_mzi.items():
+            tensor_mzi[key] = [next(pair_views) for _ in items]
+        tensor_pos = None if dic_pos is None else dict(zip(dic_pos, position_views, strict=True))
+        return converted, tensor_mzi, tensor_pos
 
     @staticmethod
     def _convert_info(
-        info: dict[str, Any], angle_fn: Callable[[torch.Tensor], Any], array_fn: Callable[[torch.Tensor], Any]
+        info: dict[str, Any], angle_fn: Callable[[Any], Any], array_fn: Callable[[Any], Any]
     ) -> dict[str, Any]:
         """Apply ``angle_fn`` to every MZI angle and ``array_fn`` to every phase array of ``info``."""
         converted: dict[str, Any] = {'N': info['N'], 'method': info['method']}
