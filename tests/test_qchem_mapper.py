@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 import deepquantum as dq
-from deepquantum.qchem import FermionToBosonMapper
+from deepquantum.qchem import FermionToBosonMapper, FockHamiltonian
 from deepquantum.qchem.mapper import (
     _apply_annihilation,
     _apply_creation,
@@ -63,6 +63,7 @@ def _mapper_settings(mapper):
 def test_exports():
     assert dq.FermionToBosonMapper is FermionToBosonMapper
     assert dq.qchem.FermionToBosonMapper is FermionToBosonMapper
+    assert dq.qchem.FockHamiltonian is FockHamiltonian
 
 
 def test_mapper_initialization_validation():
@@ -249,6 +250,23 @@ def test_extract_integrals_and_matrix_boundaries():
     h_sparse = of.get_number_preserving_sparse_operator(op, num_qubits=4, num_electrons=2).toarray()
     np.testing.assert_allclose(eigs_ours, np.linalg.eigvalsh(h_sparse), atol=1e-12)
 
+    # An InteractionOperator gives the same integrals and keeps a constant below EQ_TOLERANCE,
+    # which OpenFermion drops when converting it to a FermionOperator.
+    one_body_tensor = np.zeros((4, 4))
+    one_body_tensor[0, 0], one_body_tensor[0, 2], one_body_tensor[2, 0] = -0.5, 0.2, 0.2
+    two_body_tensor = np.zeros((4, 4, 4, 4))
+    two_body_tensor[0, 1, 2, 3] = two_body_tensor[3, 2, 1, 0] = 0.15
+    interaction = of.InteractionOperator(3e-9, one_body_tensor, two_body_tensor)
+    assert () not in of.get_fermion_operator(interaction).terms
+    one_body, two_body, constant = _extract_integrals(interaction)
+    assert constant == 3e-9
+    assert one_body == {(0, 0): -0.5, (0, 2): 0.2, (2, 0): 0.2}
+    assert two_body == {(0, 1, 2, 3): 0.15, (3, 2, 1, 0): 0.15}
+    h_tensor, _, c_tensor = _compute_hamiltonian_matrix(interaction, n=2, m=4, atol=0.0)
+    h_op, _, _ = _compute_hamiltonian_matrix(of.get_fermion_operator(interaction), n=2, m=4, atol=0.0)
+    assert c_tensor == 3e-9
+    np.testing.assert_array_equal(h_tensor, h_op)
+
     # Complex coefficients raise ValueError instead of being silently discarded.
     with pytest.raises(ValueError, match='Complex Hamiltonian coefficients'):
         _extract_integrals(FermionOperator('0^ 1', 0.5j))
@@ -318,12 +336,22 @@ def test_h2_end_to_end_matches_fci_and_dms_reconstruction():
 
     # Reconstruct the dense bosonic matrix from the sparse DMS mapping and compare with h_f.
     h_fock = mapper.mapping()
+    assert isinstance(h_fock, FockHamiltonian)
+    assert h_fock is mapper.h_fock
+    assert h_fock.energy_offset == mapper.constant
     assert list(mapper.map_dic) == mapper.basis_f
     fock_to_idx = {mapper.map_dic[det]: idx for idx, det in enumerate(mapper.basis_f)}
     reconstructed = np.zeros_like(h_f)
-    for coeff, bra_b, ket_b in h_fock:
+    for coeff, bra_b, ket_b in h_fock.terms:
         reconstructed[fock_to_idx[bra_b], fock_to_idx[ket_b]] += coeff
     np.testing.assert_array_equal(reconstructed, h_f)
+    # The Fock terms plus energy_offset give the total molecular energy.
+    assert np.linalg.eigvalsh(reconstructed)[0] + h_fock.energy_offset == pytest.approx(mapper.fci_energy(), abs=1e-10)
+    # The result is not a list of terms, so code that iterates it directly fails loudly.
+    with pytest.raises(TypeError):
+        iter(h_fock)
+    with pytest.raises(TypeError):
+        len(h_fock)
 
     # Omitting active_indices uses the full orbital space and gives identical results.
     mapper_auto = make_mapper('h2_stretched')
@@ -331,6 +359,21 @@ def test_h2_end_to_end_matches_fci_and_dms_reconstruction():
     assert mapper_auto.active_indices == (0, 1)
     assert mapper_auto.m == 4
     np.testing.assert_allclose(h_auto, h_f, atol=1e-15)
+
+
+@requires_qchem
+def test_constant_below_openfermion_tolerance_is_kept():
+    # At this bond length nuclear repulsion and frozen-core energy almost cancel. OpenFermion
+    # drops the 3.9e-9 Hartree constant when building the FermionOperator.
+    h2 = [('H', (0.0, 0.0, 0.0)), ('H', (0.0, 0.0, 0.214705986))]
+    mapper = make_mapper(geometry=h2, occupied_indices=[0])
+    h_f = mapper.construct_h_fermion(atol=0)
+    assert () not in mapper.fermion_op.terms
+    assert 0 < abs(mapper.hamiltonian.constant) < 1e-8
+    assert mapper.constant == mapper.hamiltonian.constant
+    assert mapper.mapping().energy_offset == mapper.hamiltonian.constant
+    # No active electrons: the single 0-electron state has energy 0 plus the constant.
+    np.testing.assert_array_equal(h_f, np.zeros((1, 1)))
 
 
 @requires_qchem
@@ -345,7 +388,7 @@ def test_lih_active_space_and_open_shell_h2_plus():
     np.testing.assert_allclose(eigs_lih, np.linalg.eigvalsh(h_lih_ref), atol=1e-10)
     # A frozen core and a truncated active space restrict the determinants above the full FCI.
     assert eigs_lih[0] > lih.fci_energy()
-    assert len(lih.mapping()) > 0
+    assert len(lih.mapping().terms) > 0
 
     # Open-shell H2+ (1 electron, doublet).
     h2p = make_mapper(

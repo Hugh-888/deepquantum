@@ -10,6 +10,7 @@ import os
 import tempfile
 import warnings
 from collections.abc import Sequence
+from dataclasses import dataclass
 from itertools import combinations
 from typing import Any, TYPE_CHECKING
 
@@ -26,6 +27,23 @@ FockState = tuple[int, ...]
 
 FockTerm = tuple[float, FockState, FockState]
 """Sparse Hamiltonian entry ``(coefficient, bra, ket)`` in the DMS bosonic basis."""
+
+
+@dataclass(frozen=True)
+class FockHamiltonian:
+    """Molecular Hamiltonian in the DMS bosonic Fock basis, returned by :meth:`FermionToBosonMapper.mapping`.
+
+    Total molecular energies are the eigenvalues of the operator given by ``terms`` plus
+    ``energy_offset``. The object is deliberately not iterable: use ``terms`` for the entries.
+
+    Args:
+        terms: Sparse entries ``(coeff, bra_fock, ket_fock)`` in Hartree, without the constant offset.
+        energy_offset: Scalar energy in Hartree (nuclear repulsion plus frozen-core energy) to add
+            to every eigenvalue of ``terms``.
+    """
+
+    terms: list[FockTerm]
+    energy_offset: float
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -171,11 +189,11 @@ def _apply_two_body(ket: tuple[int, ...], p: int, q: int, r: int, s: int) -> tup
 
 
 def _extract_integrals(
-    fermion_op: 'FermionOperator',
+    fermion_op: 'FermionOperator | InteractionOperator',
     *,
     imag_atol: float = 1e-12,
 ) -> tuple[dict[tuple[int, int], float], dict[tuple[int, int, int, int], float], float]:
-    r"""Extract real 0-, 1-, and 2-body integrals from a normal-ordered ``FermionOperator``.
+    r"""Extract real 0-, 1-, and 2-body integrals from a normal-ordered molecular Hamiltonian.
 
     Assumes ``fermion_op`` is a real-valued, particle-number-conserving, normal-ordered
     molecular Hamiltonian whose non-constant terms have the exact operator order
@@ -183,8 +201,12 @@ def _extract_integrals(
     Non-normal-ordered terms, unsupported body ranks, or complex coefficients with
     ``abs(imag) > imag_atol`` raise ``ValueError``.
 
+    An ``InteractionOperator`` is read entry by entry, so every nonzero coefficient is kept,
+    including a constant below OpenFermion's ``EQ_TOLERANCE``, which converting it to a
+    ``FermionOperator`` would drop.
+
     Args:
-        fermion_op: Input OpenFermion ``FermionOperator``.
+        fermion_op: Input OpenFermion ``FermionOperator`` or ``InteractionOperator``.
         imag_atol: Tolerance below which tiny imaginary rounding noise is treated as zero.
 
     Returns:
@@ -197,7 +219,11 @@ def _extract_integrals(
     two_body: dict[tuple[int, int, int, int], float] = {}
     constant = 0.0
 
-    for term, coeff in fermion_op.terms.items():
+    if hasattr(fermion_op, 'terms'):
+        items = fermion_op.terms.items()
+    else:
+        items = ((term, fermion_op[term]) for term in fermion_op)
+    for term, coeff in items:
         if coeff == 0:
             continue
         if abs(np.imag(coeff)) > imag_atol:
@@ -225,7 +251,7 @@ def _extract_integrals(
 
 
 def _compute_hamiltonian_matrix(
-    fermion_op: 'FermionOperator',
+    fermion_op: 'FermionOperator | InteractionOperator',
     n: int,
     m: int,
     *,
@@ -241,7 +267,8 @@ def _compute_hamiltonian_matrix(
     symmetric and every element differs from the untruncated matrix by at most ``atol``.
 
     Args:
-        fermion_op: Normal-ordered real OpenFermion molecular Hamiltonian.
+        fermion_op: Normal-ordered real OpenFermion molecular Hamiltonian, as a ``FermionOperator``
+            or an ``InteractionOperator``.
         n: Number of active electrons.
         m: Number of active spin-orbitals.
         atol: Magnitude threshold at or below which matrix elements are set to zero.
@@ -459,9 +486,10 @@ class FermionToBosonMapper:
     Important semantics and boundaries:
 
     - **Constant energy offset**: The scalar constant term (nuclear repulsion plus frozen-core
-      energy) is stored separately in ``self.constant`` and is **not** included on the diagonal
-      of ``h_matrix`` or in the mapped ``h_fock`` terms. Total molecular eigenvalues are given
-      by ``eigval(h_matrix) + self.constant``.
+      energy) is taken unchanged from ``self.hamiltonian.constant`` and stored separately in
+      ``self.constant``. It is **not** included on the diagonal of ``h_matrix`` or in the mapped
+      Fock terms; :meth:`mapping` returns it as ``energy_offset`` together with the terms. Total
+      molecular eigenvalues are given by ``eigval(h_matrix) + self.constant``.
     - **Fixed electron number, unrestricted spin**: ``h_matrix`` acts on all ``n``-electron Slater
       determinants of the ``m`` active spin orbitals. It fixes the electron number but neither the
       spin projection nor the total spin, so its lowest eigenvalue can belong to a different spin
@@ -527,7 +555,7 @@ class FermionToBosonMapper:
         self.fermion_op: FermionOperator | None = None
         self.basis_f: list[FermionState] | None = None
         self.h_matrix: np.ndarray | None = None
-        self.h_fock: list[FockTerm] | None = None
+        self.h_fock: FockHamiltonian | None = None
         self.map_dic: dict[FermionState, FockState] | None = None
         self._fci_energy: float | None = None
 
@@ -589,7 +617,11 @@ class FermionToBosonMapper:
         Hamiltonian in the configured active space, and assembles the real-valued subspace matrix.
         No FCI calculation is run here; see :meth:`fci_energy`. The scalar constant energy offset
         (nuclear repulsion plus frozen-core energy) is stored on ``self.constant`` and is **not**
-        added to the diagonal of the returned matrix. When ``active_indices`` was omitted
+        added to the diagonal of the returned matrix. The matrix and ``self.constant`` are built
+        from ``self.hamiltonian`` (an OpenFermion ``InteractionOperator``). ``self.fermion_op`` holds
+        the same Hamiltonian as a ``FermionOperator`` for use with OpenFermion; OpenFermion drops
+        its coefficients below ``EQ_TOLERANCE`` (``1e-8``), including a small constant term, so it
+        is not used here. When ``active_indices`` was omitted
         (``None``), all non-frozen spatial orbitals are selected and reported by
         ``self.active_indices`` and ``self.m`` afterwards.
 
@@ -669,7 +701,7 @@ class FermionToBosonMapper:
             active_indices=list(active_indices),
         )
         fermion_op = get_fermion_operator(hamiltonian)
-        h_matrix, basis_f, constant = _compute_hamiltonian_matrix(fermion_op, self.n, m, atol=atol)
+        h_matrix, basis_f, constant = _compute_hamiltonian_matrix(hamiltonian, self.n, m, atol=atol)
 
         self._resolved_active_indices = active_indices
         self.molecule = molecule
@@ -684,11 +716,12 @@ class FermionToBosonMapper:
         self._fci_energy = None
         return h_matrix
 
-    def mapping(self, atol: float = 0.0) -> list[FockTerm]:
+    def mapping(self, atol: float = 0.0) -> FockHamiltonian:
         """Map the fermionic subspace Hamiltonian to sparse DMS bosonic Fock-space terms.
 
-        Requires :meth:`construct_h_fermion` to have been called first. The returned entries
-        exclude the constant offset ``self.constant``.
+        Requires :meth:`construct_h_fermion` to have been called first. The result carries the
+        constant offset ``self.constant`` as ``energy_offset`` next to the Fock terms, which do
+        not include it, and is also stored on ``self.h_fock``.
 
         Args:
             atol: Magnitude threshold above which matrix elements of ``self.h_matrix`` are
@@ -696,13 +729,15 @@ class FermionToBosonMapper:
                 dropped together. Default: ``0.0`` (all nonzero entries)
 
         Returns:
-            List of ``(coeff, bra_fock, ket_fock)`` tuples where ``bra_fock`` and ``ket_fock``
-            are ``self.n``-mode bosonic Fock occupation tuples. ``self.map_dic`` maps each Slater
+            :class:`FockHamiltonian` whose ``terms`` are ``(coeff, bra_fock, ket_fock)`` tuples,
+            where ``bra_fock`` and ``ket_fock`` are ``self.n``-mode bosonic Fock occupation tuples,
+            and whose ``energy_offset`` equals ``self.constant``. ``self.map_dic`` maps each Slater
             determinant in ``self.basis_f`` to its Fock state.
         """
         if self.h_matrix is None or self.basis_f is None:
             raise RuntimeError('Call construct_h_fermion() before mapping().')
-        self.h_fock, self.map_dic = _get_dms_mapping(self.h_matrix, self.basis_f, atol=atol)
+        terms, self.map_dic = _get_dms_mapping(self.h_matrix, self.basis_f, atol=atol)
+        self.h_fock = FockHamiltonian(terms=terms, energy_offset=self.constant)
         return self.h_fock
 
     def fci_energy(self) -> float:
