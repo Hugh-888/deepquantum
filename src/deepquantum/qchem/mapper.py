@@ -709,13 +709,20 @@ class FermionToBosonMapper:
         """Return the full-system FCI ground-state energy in Hartree, computed by PySCF on demand.
 
         The FCI runs over all electrons and spatial orbitals of the molecule in the SCF orbital
-        basis, with the spin projection set by ``multiplicity``. It ignores ``occupied_indices``
-        and ``active_indices``, and the result is cached until :meth:`construct_h_fermion` runs
-        again. It is a reference energy and in general differs from
-        ``min(eigval(h_matrix)) + self.constant``: a frozen core or a truncated active space
+        basis. It returns the lowest energy with total spin ``S = (multiplicity - 1) / 2``. The
+        unconstrained solver is tried first; if it does not converge or ends in a state of
+        another total spin (e.g. a nearby state in a stretched bond, or the triplet ground state
+        of O2 when ``multiplicity=1``), the FCI is solved again constrained to ``S`` with PySCF's
+        ``fci.addons.fix_spin_``. It ignores ``occupied_indices`` and ``active_indices``, and the result is cached until
+        :meth:`construct_h_fermion` runs again. It is a reference energy and in general differs
+        from ``min(eigval(h_matrix)) + self.constant``: a frozen core or a truncated active space
         restricts the determinants in ``h_matrix``, and because ``h_matrix`` does not restrict the
         spin, its lowest eigenvalue may belong to another spin state, e.g. the singlet ground state
         of H2 when ``multiplicity=3``. Requires :meth:`construct_h_fermion` to have been called first.
+
+        Raises:
+            RuntimeError: If the FCI solver does not converge or does not reach the requested
+                total spin, also with the spin constraint. Nothing is cached in that case.
         """
         if self.molecule is None:
             raise RuntimeError('Call construct_h_fermion() before fci_energy().')
@@ -723,8 +730,33 @@ class FermionToBosonMapper:
             from pyscf import fci
 
             pyscf_data = self.molecule._pyscf_data
-            solver = fci.FCI(pyscf_data['mol'], pyscf_data['scf'].mo_coeff)
-            solver.verbose = 0
-            energy, _ = solver.kernel()
-            self._fci_energy = float(energy)
+            mol, mo_coeff = pyscf_data['mol'], pyscf_data['scf'].mo_coeff
+            spin = (self.multiplicity - 1) / 2
+            target_ss = spin * (spin + 1)
+            # The unconstrained solver finds the lowest state with the spin projection set by
+            # ``multiplicity``. If that state also has the requested total spin, it is the lowest
+            # state of that spin. Otherwise solve again with a penalty on other spins, which is
+            # about twice as slow per iteration, so it is only used when needed.
+            for constrained in (False, True):
+                solver = fci.FCI(mol, mo_coeff)
+                if constrained:
+                    solver = fci.addons.fix_spin_(solver, ss=target_ss)
+                solver.verbose = 0
+                energy, civec = solver.kernel()
+                ss = solver.spin_square(civec, mo_coeff.shape[1], mol.nelec)[0] if solver.converged else None
+                if ss is not None and abs(ss - target_ss) <= 1e-3:
+                    self._fci_energy = float(energy)
+                    return self._fci_energy
+            if ss is None:
+                raise RuntimeError(
+                    f'The PySCF FCI solver did not converge, also with the spin constraint (last energy '
+                    f'{float(energy):.10g} Hartree, multiplicity={self.multiplicity}); no FCI energy is '
+                    "returned or cached. Run pyscf.fci.FCI on self.molecule._pyscf_data['mol'] with a "
+                    'larger max_cycle or max_space to obtain a reference energy for this system.'
+                )
+            raise RuntimeError(
+                f'The spin-constrained PySCF FCI solver converged to a state with <S^2> = {ss:.6g}, but '
+                f'multiplicity={self.multiplicity} requires <S^2> = {target_ss:.6g}; no FCI energy is '
+                'returned or cached.'
+            )
         return self._fci_energy

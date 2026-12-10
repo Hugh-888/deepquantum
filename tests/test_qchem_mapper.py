@@ -396,6 +396,75 @@ def test_scf_not_converged_warns(monkeypatch):
 
 
 @requires_qchem
+def test_fci_energy_targets_requested_spin_and_requires_convergence(monkeypatch):
+    from pyscf import fci
+
+    # Stretched N2: singlet, triplet, quintet and septet lie within about 5e-5 Hartree, and the
+    # unconstrained Davidson solver either does not converge or converges to the triplet.
+    n2 = [('N', (0.0, 0.0, 0.0)), ('N', (0.0, 0.0, 3.25))]
+    mapper = FermionToBosonMapper(n2, 'sto-3g', 1, 0, 14, occupied_indices=range(6), active_indices=[6, 7])
+    mapper.construct_h_fermion()
+
+    real_fci = fci.FCI
+
+    def one_cycle_fci(*args, **kwargs):
+        solver = real_fci(*args, **kwargs)
+        solver.max_cycle = 1
+        return solver
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fci, 'FCI', one_cycle_fci)
+        with pytest.raises(RuntimeError, match='FCI solver did not converge'):
+            mapper.fci_energy()
+    assert mapper._fci_energy is None
+
+    # Singlet ground state from an independent sparse eigensolver (scipy eigsh on the PySCF FCI
+    # Hamiltonian), not the triplet energy -107.43815469.
+    assert mapper.fci_energy() == pytest.approx(-107.43820441, abs=1e-7)
+
+
+@requires_qchem
+def test_fci_energy_falls_back_to_spin_constraint_only_when_needed(monkeypatch):
+    from pyscf import fci
+
+    real_fix_spin = fci.addons.fix_spin_
+    targets = []
+
+    def recording_fix_spin(solver, ss=None, **kwargs):
+        targets.append(ss)
+        return real_fix_spin(solver, ss=ss, **kwargs)
+
+    monkeypatch.setattr(fci.addons, 'fix_spin_', recording_fix_spin)
+    o2 = [('O', (0.0, 0.0, 0.0)), ('O', (0.0, 0.0, 1.21))]
+
+    # The triplet ground state of O2 comes straight from the unconstrained solver.
+    triplet = FermionToBosonMapper(o2, 'sto-3g', 3, 0, 16, occupied_indices=range(7), active_indices=[7, 8, 9])
+    triplet.construct_h_fermion()
+    assert triplet.fci_energy() == pytest.approx(-147.74478939, abs=1e-7)
+    assert targets == []
+
+    # With multiplicity=1 the unconstrained solver still converges to the triplet (<S^2> = 2),
+    # so the singlet is solved again with the spin constraint.
+    singlet = FermionToBosonMapper(o2, 'sto-3g', 1, 0, 16, occupied_indices=range(7), active_indices=[7, 8, 9])
+    singlet.construct_h_fermion()
+
+    # If the constrained solver also ends in the wrong spin, its energy (which then includes the
+    # spin penalty) is rejected and nothing is cached.
+    def triplet_fix_spin(solver, ss=None, **kwargs):
+        return real_fix_spin(solver, ss=2.0, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fci.addons, 'fix_spin_', triplet_fix_spin)
+        with pytest.raises(RuntimeError, match=r'<S\^2> = 2'):
+            singlet.fci_energy()
+    assert singlet._fci_energy is None
+
+    assert singlet.fci_energy() == pytest.approx(-147.70661449, abs=1e-7)
+    assert targets == [0.0]
+    assert singlet.fci_energy() > triplet.fci_energy()
+
+
+@requires_qchem
 def test_matrix_size_is_checked_before_allocation(monkeypatch):
     import openfermionpyscf
 
