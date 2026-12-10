@@ -229,6 +229,43 @@ def test_get_dms_mapping():
         _get_dms_mapping(h2, basis_1e, atol=True)  # type: ignore[arg-type]
 
 
+def test_get_dms_mapping_scans_in_blocks(monkeypatch):
+    import tracemalloc
+
+    def reference_terms(h_f, basis, atol):
+        fock = [_dms_bosonic_state(det) for det in basis]
+        abs_h = np.abs(h_f)
+        rows, cols = np.nonzero(np.maximum(abs_h, abs_h.T) > atol)
+        return [(float(h_f[k, j]), fock[k], fock[j]) for k, j in zip(rows, cols, strict=True)]
+
+    # A non-symmetric matrix gives the same entries in the same order as filtering it at once,
+    # also with blocks of 3 rows that do not divide the 35 rows evenly.
+    rng = np.random.default_rng(7)
+    basis = list(combinations(range(7), 3))
+    h_f = rng.normal(size=(35, 35)) * rng.choice([1e-12, 1e-3, 1.0], size=(35, 35))
+    for block_bytes in (None, 3 * 35 * 8):
+        if block_bytes is not None:
+            monkeypatch.setattr(dq.qchem.mapper, '_FILTER_BLOCK_BYTES', block_bytes)
+        for atol in (0.0, 1e-8, float(np.median(np.abs(h_f))), float(abs(h_f[3, 5])), 10.0):
+            terms, state_map = _get_dms_mapping(h_f, basis, atol=atol)
+            assert terms == reference_terms(h_f, basis, atol)
+            assert state_map == {det: _dms_bosonic_state(det) for det in basis}
+    # Filtering a 25 MiB matrix that yields no terms needs only block-sized temporary arrays
+    # (1 MiB blocks here), instead of two more arrays of the size of the matrix.
+    monkeypatch.setattr(dq.qchem.mapper, '_FILTER_BLOCK_BYTES', 2**20)
+    basis = list(combinations(range(16), 4))
+    h_big = rng.normal(size=(len(basis), len(basis)))
+    h_big += h_big.T
+    tracemalloc.start()
+    try:
+        terms, _ = _get_dms_mapping(h_big, basis, atol=1e9)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert terms == []
+    assert peak < h_big.nbytes / 4
+
+
 @requires_openfermion
 def test_extract_integrals_and_matrix_boundaries():
     import openfermion as of

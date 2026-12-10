@@ -346,6 +346,10 @@ def _dms_bosonic_state(fermion_state: FermionState) -> FockState:
     return tuple(q)
 
 
+_FILTER_BLOCK_BYTES = 4 * 2**20
+"""Approximate size of the row blocks that :func:`_get_dms_mapping` scans at a time."""
+
+
 def _get_dms_mapping(
     h_f: np.ndarray,
     basis: Sequence[FermionState],
@@ -355,7 +359,9 @@ def _get_dms_mapping(
     """Convert a fermionic subspace Hamiltonian matrix to sparse DMS bosonic Fock transitions.
 
     An off-diagonal pair ``(k, j)`` and ``(j, k)`` is kept or dropped together, based on the larger
-    magnitude of the two entries, so the selected transitions stay Hermitian.
+    magnitude of the two entries, so the selected transitions stay Hermitian. The matrix is scanned
+    in blocks of rows of about ``_FILTER_BLOCK_BYTES``, so the temporary arrays stay that small
+    whatever the size of ``h_f``. Entries are listed row by row in increasing column order.
 
     Args:
         h_f: Hamiltonian matrix whose rows and columns follow ``basis``.
@@ -371,12 +377,19 @@ def _get_dms_mapping(
     if h_f.shape != (dim, dim):
         raise ValueError(f'Expected h_f with shape {(dim, dim)}, got {h_f.shape}.')
 
-    state_map = {det: _dms_bosonic_state(det) for det in basis}
-    fock_basis = list(state_map.values())
-    abs_h = np.abs(h_f)
-    rows, cols = np.nonzero(np.maximum(abs_h, abs_h.T) > atol)
-    fock_terms = [(float(h_f[k, j]), fock_basis[k], fock_basis[j]) for k, j in zip(rows, cols, strict=True)]
-    return fock_terms, state_map
+    fock_basis = [_dms_bosonic_state(det) for det in basis]
+    rows_per_block = max(1, _FILTER_BLOCK_BYTES // (h_f.itemsize * max(dim, 1)))
+    fock_terms: list[FockTerm] = []
+    for start in range(0, dim, rows_per_block):
+        stop = min(start + rows_per_block, dim)
+        block = h_f[start:stop]
+        keep = np.abs(block) > atol
+        keep |= np.abs(h_f[:, start:stop].T) > atol
+        rows, cols = np.nonzero(keep)
+        fock_terms.extend(
+            (float(block[r, c]), fock_basis[start + r], fock_basis[c]) for r, c in zip(rows, cols, strict=True)
+        )
+    return fock_terms, dict(zip(basis, fock_basis, strict=True))
 
 
 def _check_active_space(n_active_electrons: int, n_active_orbitals: int, multiplicity: int) -> None:
