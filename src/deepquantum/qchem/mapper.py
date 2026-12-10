@@ -401,7 +401,8 @@ def _check_matrix_size(n: int, m: int, max_memory_gib: float) -> None:
         raise ValueError(
             f'The {n}-electron subspace of {m} active spin orbitals has dimension {dim}, so the dense '
             f'Hamiltonian matrix needs {memory_gib:.3g} GiB, which exceeds max_memory_gib={max_memory_gib:g}. '
-            'Choose a smaller active space with active_indices/occupied_indices or raise max_memory_gib.'
+            'Choose a smaller active space with active_indices/occupied_indices or call '
+            'construct_h_fermion(max_memory_gib=...) with a larger limit.'
         )
 
 
@@ -498,8 +499,9 @@ class FermionToBosonMapper:
       ROHF calculation. If the SCF does not converge, a ``RuntimeWarning`` is emitted and
       ``self.scf_converged`` is ``False``.
     - **Matrix size**: ``h_matrix`` is dense with dimension ``C(m, n)``.
-      :meth:`construct_h_fermion` raises ``ValueError`` before allocating it when it would exceed
-      ``max_memory_gib``.
+      :meth:`construct_h_fermion`, also when :meth:`mapping` calls it, raises ``ValueError`` before
+      allocating it when it would exceed ``max_memory_gib``. :meth:`fci_energy` does not use
+      ``h_matrix`` and is not subject to this limit.
     - **Real normal-ordered molecular Hamiltonians**: The subspace builder expects a real-valued,
       particle-number-conserving, normal-ordered molecular Hamiltonian with 0-, 1-, and 2-body
       terms (as returned by OpenFermion's ``get_fermion_operator(hamiltonian)``). Complex
@@ -613,8 +615,9 @@ class FermionToBosonMapper:
     def construct_h_fermion(self, atol: float = 1e-8, max_memory_gib: float = 4.0) -> np.ndarray:
         """Build the molecular fermionic Hamiltonian matrix in the active ``n``-electron subspace.
 
-        Runs an SCF calculation with PySCF via OpenFermion, extracts the normal-ordered molecular
-        Hamiltonian in the configured active space, and assembles the real-valued subspace matrix.
+        Runs an SCF calculation with PySCF via OpenFermion (once per mapper, shared with
+        :meth:`fci_energy`), extracts the normal-ordered molecular Hamiltonian in the configured
+        active space, and assembles the real-valued subspace matrix.
         No FCI calculation is run here; see :meth:`fci_energy`. The scalar constant energy offset
         (nuclear repulsion plus frozen-core energy) is stored on ``self.constant`` and is **not**
         added to the diagonal of the returned matrix. The matrix and ``self.constant`` are built
@@ -644,40 +647,8 @@ class FermionToBosonMapper:
         if self._requested_active_indices is not None:
             _check_matrix_size(self.n, 2 * len(self._requested_active_indices), max_memory_gib)
 
-        try:
-            from openfermion import get_fermion_operator
-            from openfermion.chem import MolecularData
-            from openfermionpyscf import run_pyscf
-        except ImportError as exc:
-            raise ImportError(
-                'FermionToBosonMapper.construct_h_fermion requires optional quantum chemistry dependencies. '
-                "Install them with `pip install 'deepquantum[qchem]'`."
-            ) from exc
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            molecule = MolecularData(
-                list(self.geometry),
-                self.basis,
-                self.multiplicity,
-                self.charge,
-                filename=os.path.join(tmpdir, 'molecule'),
-            )
-            if molecule.n_electrons != self.n_electrons:
-                raise ValueError(
-                    f'Configured n_electrons={self.n_electrons} does not match the molecule electron count '
-                    f'({molecule.n_electrons}) implied by geometry and charge={self.charge}.'
-                )
-            molecule = run_pyscf(molecule, run_scf=True, run_fci=False)
-
-        scf_converged = bool(molecule._pyscf_data['scf'].converged)
-        if not scf_converged:
-            warnings.warn(
-                f'The PySCF SCF calculation did not converge (E_HF = {molecule.hf_energy:.10g} Hartree); '
-                'the Hamiltonian is expressed in unconverged molecular orbitals, so frozen-core and '
-                'active-space results may be unreliable.',
-                RuntimeWarning,
-                stacklevel=2,
-            )
+        molecule = self._run_scf()
+        from openfermion import get_fermion_operator
 
         n_orbitals = int(molecule.n_orbitals)
         for idx in self.occupied_indices:
@@ -704,8 +675,6 @@ class FermionToBosonMapper:
         h_matrix, basis_f, constant = _compute_hamiltonian_matrix(hamiltonian, self.n, m, atol=atol)
 
         self._resolved_active_indices = active_indices
-        self.molecule = molecule
-        self.scf_converged = scf_converged
         self.hamiltonian = hamiltonian
         self.constant = constant
         self.fermion_op = fermion_op
@@ -713,13 +682,58 @@ class FermionToBosonMapper:
         self.h_matrix = h_matrix
         self.h_fock = None
         self.map_dic = None
-        self._fci_energy = None
         return h_matrix
+
+    def _run_scf(self) -> 'MolecularData':
+        """Run the PySCF SCF calculation once and return the cached ``MolecularData``.
+
+        The molecular settings are read-only, so the result is shared by :meth:`construct_h_fermion`
+        and :meth:`fci_energy`. It is stored on ``self.molecule`` and ``self.scf_converged``.
+        """
+        if self.molecule is not None:
+            return self.molecule
+        try:
+            from openfermion.chem import MolecularData
+            from openfermionpyscf import run_pyscf
+        except ImportError as exc:
+            raise ImportError(
+                'FermionToBosonMapper requires optional quantum chemistry dependencies. '
+                "Install them with `pip install 'deepquantum[qchem]'`."
+            ) from exc
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            molecule = MolecularData(
+                list(self.geometry),
+                self.basis,
+                self.multiplicity,
+                self.charge,
+                filename=os.path.join(tmpdir, 'molecule'),
+            )
+            if molecule.n_electrons != self.n_electrons:
+                raise ValueError(
+                    f'Configured n_electrons={self.n_electrons} does not match the molecule electron count '
+                    f'({molecule.n_electrons}) implied by geometry and charge={self.charge}.'
+                )
+            molecule = run_pyscf(molecule, run_scf=True, run_fci=False)
+
+        scf_converged = bool(molecule._pyscf_data['scf'].converged)
+        if not scf_converged:
+            warnings.warn(
+                f'The PySCF SCF calculation did not converge (E_HF = {molecule.hf_energy:.10g} Hartree); '
+                'the Hamiltonian is expressed in unconverged molecular orbitals, so frozen-core and '
+                'active-space results may be unreliable.',
+                RuntimeWarning,
+                stacklevel=3,
+            )
+        self.molecule = molecule
+        self.scf_converged = scf_converged
+        return molecule
 
     def mapping(self, atol: float = 0.0) -> FockHamiltonian:
         """Map the fermionic subspace Hamiltonian to sparse DMS bosonic Fock-space terms.
 
-        Requires :meth:`construct_h_fermion` to have been called first. The result carries the
+        If ``self.h_matrix`` has not been built yet, :meth:`construct_h_fermion` is called first
+        with its default arguments, including the ``max_memory_gib`` check. The result carries the
         constant offset ``self.constant`` as ``energy_offset`` next to the Fock terms, which do
         not include it, and is also stored on ``self.h_fock``.
 
@@ -734,8 +748,9 @@ class FermionToBosonMapper:
             and whose ``energy_offset`` equals ``self.constant``. ``self.map_dic`` maps each Slater
             determinant in ``self.basis_f`` to its Fock state.
         """
+        atol = _validate_non_negative_tol(atol, 'atol')
         if self.h_matrix is None or self.basis_f is None:
-            raise RuntimeError('Call construct_h_fermion() before mapping().')
+            self.construct_h_fermion()
         terms, self.map_dic = _get_dms_mapping(self.h_matrix, self.basis_f, atol=atol)
         self.h_fock = FockHamiltonian(terms=terms, energy_offset=self.constant)
         return self.h_fock
@@ -748,23 +763,25 @@ class FermionToBosonMapper:
         unconstrained solver is tried first; if it does not converge or ends in a state of
         another total spin (e.g. a nearby state in a stretched bond, or the triplet ground state
         of O2 when ``multiplicity=1``), the FCI is solved again constrained to ``S`` with PySCF's
-        ``fci.addons.fix_spin_``. It ignores ``occupied_indices`` and ``active_indices``, and the result is cached until
-        :meth:`construct_h_fermion` runs again. It is a reference energy and in general differs
-        from ``min(eigval(h_matrix)) + self.constant``: a frozen core or a truncated active space
+        ``fci.addons.fix_spin_``. It ignores ``occupied_indices`` and ``active_indices``, and the
+        result is cached.
+
+        Only the SCF orbitals are needed, so it can be called on its own: it runs the SCF if
+        needed (shared with :meth:`construct_h_fermion`), never builds ``h_matrix`` and is not
+        limited by ``max_memory_gib``. It is a reference energy and in general differs from
+        ``min(eigval(h_matrix)) + self.constant``: a frozen core or a truncated active space
         restricts the determinants in ``h_matrix``, and because ``h_matrix`` does not restrict the
         spin, its lowest eigenvalue may belong to another spin state, e.g. the singlet ground state
-        of H2 when ``multiplicity=3``. Requires :meth:`construct_h_fermion` to have been called first.
+        of H2 when ``multiplicity=3``.
 
         Raises:
             RuntimeError: If the FCI solver does not converge or does not reach the requested
                 total spin, also with the spin constraint. Nothing is cached in that case.
         """
-        if self.molecule is None:
-            raise RuntimeError('Call construct_h_fermion() before fci_energy().')
         if self._fci_energy is None:
+            pyscf_data = self._run_scf()._pyscf_data
             from pyscf import fci
 
-            pyscf_data = self.molecule._pyscf_data
             mol, mo_coeff = pyscf_data['mol'], pyscf_data['scf'].mo_coeff
             spin = (self.multiplicity - 1) / 2
             target_ss = spin * (spin + 1)

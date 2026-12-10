@@ -94,12 +94,6 @@ def test_mapper_initialization_validation():
     assert mapper_full.active_indices is None
     assert mapper_full.m is None
 
-    # Calling mapping() or fci_energy() before construct_h_fermion() raises RuntimeError.
-    with pytest.raises(RuntimeError, match='construct_h_fermion'):
-        mapper.mapping()
-    with pytest.raises(RuntimeError, match='construct_h_fermion'):
-        mapper.fci_energy()
-
     # Required molecular arguments have no defaults.
     with pytest.raises(TypeError):
         FermionToBosonMapper()  # type: ignore[call-arg]
@@ -374,6 +368,44 @@ def test_constant_below_openfermion_tolerance_is_kept():
     assert mapper.mapping().energy_offset == mapper.hamiltonian.constant
     # No active electrons: the single 0-electron state has energy 0 plus the constant.
     np.testing.assert_array_equal(h_f, np.zeros((1, 1)))
+
+
+@requires_qchem
+def test_mapping_and_fci_energy_can_be_called_on_their_own(monkeypatch):
+    import openfermionpyscf
+
+    real_run_pyscf = openfermionpyscf.run_pyscf
+    scf_runs = []
+
+    def counting_run_pyscf(*args, **kwargs):
+        scf_runs.append(1)
+        return real_run_pyscf(*args, **kwargs)
+
+    monkeypatch.setattr(openfermionpyscf, 'run_pyscf', counting_run_pyscf)
+    reference = make_mapper()
+    reference.construct_h_fermion()
+    expected = reference.mapping()
+    scf_runs.clear()
+
+    # fci_energy() only needs the SCF orbitals and builds no matrix.
+    mapper = make_mapper()
+    energy = mapper.fci_energy()
+    assert energy == pytest.approx(reference.fci_energy(), abs=1e-12)
+    assert mapper.h_matrix is None
+    # mapping() builds the matrix on demand and reuses the SCF, as does a later construct_h_fermion().
+    h_fock = mapper.mapping()
+    assert h_fock.terms == expected.terms
+    assert h_fock.energy_offset == expected.energy_offset
+    mapper.construct_h_fermion()
+    assert len(scf_runs) == 1
+    assert mapper._fci_energy == energy
+
+    # LiH/cc-pVDZ: the 73815-dimensional matrix exceeds max_memory_gib, but the FCI does not need it.
+    lih = make_mapper('lih', basis='cc-pvdz')
+    with pytest.raises(ValueError, match='dimension 73815'):
+        lih.mapping()
+    assert lih.h_matrix is None
+    assert lih.fci_energy() == pytest.approx(-8.01311056, abs=1e-7)
 
 
 @requires_qchem
