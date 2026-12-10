@@ -361,7 +361,7 @@ def test_constant_below_openfermion_tolerance_is_kept():
     # drops the 3.9e-9 Hartree constant when building the FermionOperator.
     h2 = [('H', (0.0, 0.0, 0.0)), ('H', (0.0, 0.0, 0.214705986))]
     mapper = make_mapper(geometry=h2, occupied_indices=[0])
-    h_f = mapper.construct_h_fermion(atol=0)
+    h_f = mapper.construct_h_fermion()
     assert () not in mapper.fermion_op.terms
     assert 0 < abs(mapper.hamiltonian.constant) < 1e-8
     assert mapper.constant == mapper.hamiltonian.constant
@@ -406,6 +406,29 @@ def test_mapping_and_fci_energy_can_be_called_on_their_own(monkeypatch):
         lih.mapping()
     assert lih.h_matrix is None
     assert lih.fci_energy() == pytest.approx(-8.01311056, abs=1e-7)
+
+
+@requires_qchem
+def test_mapping_atol_is_the_only_truncation():
+    # H2/sto-3g has 10 nonzero matrix elements; a larger threshold used earlier must not
+    # remove any of them from a later mapping(atol=0).
+    direct = make_mapper().mapping(atol=0)
+    assert len(direct.terms) == 10
+    mapper = make_mapper()
+    mapper.construct_h_fermion()
+    assert len(mapper.mapping(atol=0.2).terms) == 6
+    assert mapper.mapping(atol=0).terms == direct.terms
+
+    # h_matrix is the symmetrized matrix without truncation. LiH/sto-3g has a few nonzero
+    # elements at or below 1e-8: mapping(atol=0) keeps them and the default mapping() drops them.
+    lih = make_mapper('lih')
+    h_lih = lih.construct_h_fermion()
+    h_ref, _, _ = _compute_hamiltonian_matrix(lih.hamiltonian, lih.n, lih.m, atol=0.0)
+    np.testing.assert_array_equal(h_lih, h_ref)
+    n_tiny = np.count_nonzero((h_lih != 0) & (np.abs(h_lih) <= 1e-8))
+    assert n_tiny > 0
+    assert len(lih.mapping(atol=0).terms) == np.count_nonzero(h_lih)
+    assert len(lih.mapping().terms) == np.count_nonzero(h_lih) - n_tiny
 
 
 @requires_qchem

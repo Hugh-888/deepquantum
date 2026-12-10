@@ -506,10 +506,10 @@ class FermionToBosonMapper:
       particle-number-conserving, normal-ordered molecular Hamiltonian with 0-, 1-, and 2-body
       terms (as returned by OpenFermion's ``get_fermion_operator(hamiltonian)``). Complex
       coefficients above numerical noise or non-normal-ordered terms raise ``ValueError``.
-    - **Matrix-element truncation**: :meth:`construct_h_fermion` assembles all nonzero integrals,
-      symmetrizes the matrix, and then sets matrix elements with magnitude at most ``atol``
-      (default ``1e-8``) to zero. ``h_matrix`` is exactly symmetric, and each element differs from
-      the untruncated matrix by at most ``atol``.
+    - **Single truncation threshold**: :meth:`construct_h_fermion` assembles all nonzero integrals
+      and symmetrizes the matrix without truncating it, so ``h_matrix`` is exactly symmetric and
+      complete. Small matrix elements are dropped only once, by the ``atol`` of :meth:`mapping`
+      (default ``1e-8``), so its result does not depend on earlier calls.
     - **Read-only configuration**: The molecular arguments are validated once at construction and
       exposed as read-only properties, together with the derived ``n`` and ``m``. Create a new
       mapper to use a different molecule or active space.
@@ -612,13 +612,14 @@ class FermionToBosonMapper:
         active = self.active_indices
         return None if active is None else 2 * len(active)
 
-    def construct_h_fermion(self, atol: float = 1e-8, max_memory_gib: float = 4.0) -> np.ndarray:
+    def construct_h_fermion(self, max_memory_gib: float = 4.0) -> np.ndarray:
         """Build the molecular fermionic Hamiltonian matrix in the active ``n``-electron subspace.
 
         Runs an SCF calculation with PySCF via OpenFermion (once per mapper, shared with
         :meth:`fci_energy`), extracts the normal-ordered molecular Hamiltonian in the configured
-        active space, and assembles the real-valued subspace matrix.
-        No FCI calculation is run here; see :meth:`fci_energy`. The scalar constant energy offset
+        active space, and assembles the real-valued subspace matrix. The matrix is symmetrized as
+        :math:`(H + H^T) / 2` but not truncated; small elements are dropped only by
+        :meth:`mapping`. No FCI calculation is run here; see :meth:`fci_energy`. The scalar constant energy offset
         (nuclear repulsion plus frozen-core energy) is stored on ``self.constant`` and is **not**
         added to the diagonal of the returned matrix. The matrix and ``self.constant`` are built
         from ``self.hamiltonian`` (an OpenFermion ``InteractionOperator``). ``self.fermion_op`` holds
@@ -629,8 +630,6 @@ class FermionToBosonMapper:
         ``self.active_indices`` and ``self.m`` afterwards.
 
         Args:
-            atol: Magnitude threshold at or below which elements of the symmetrized matrix are
-                set to zero. Default: ``1e-8``
             max_memory_gib: Upper bound in GiB on the dense float64 matrix of dimension
                 ``C(m, n)``. A larger subspace raises ``ValueError`` before the matrix is
                 allocated. Default: ``4.0``
@@ -642,7 +641,6 @@ class FermionToBosonMapper:
         Warns:
             RuntimeWarning: If the PySCF SCF calculation does not converge.
         """
-        atol = _validate_non_negative_tol(atol, 'atol')
         max_memory_gib = _validate_non_negative_tol(max_memory_gib, 'max_memory_gib')
         if self._requested_active_indices is not None:
             _check_matrix_size(self.n, 2 * len(self._requested_active_indices), max_memory_gib)
@@ -672,7 +670,7 @@ class FermionToBosonMapper:
             active_indices=list(active_indices),
         )
         fermion_op = get_fermion_operator(hamiltonian)
-        h_matrix, basis_f, constant = _compute_hamiltonian_matrix(hamiltonian, self.n, m, atol=atol)
+        h_matrix, basis_f, constant = _compute_hamiltonian_matrix(hamiltonian, self.n, m, atol=0.0)
 
         self._resolved_active_indices = active_indices
         self.hamiltonian = hamiltonian
@@ -729,18 +727,19 @@ class FermionToBosonMapper:
         self.scf_converged = scf_converged
         return molecule
 
-    def mapping(self, atol: float = 0.0) -> FockHamiltonian:
+    def mapping(self, atol: float = 1e-8) -> FockHamiltonian:
         """Map the fermionic subspace Hamiltonian to sparse DMS bosonic Fock-space terms.
 
         If ``self.h_matrix`` has not been built yet, :meth:`construct_h_fermion` is called first
-        with its default arguments, including the ``max_memory_gib`` check. The result carries the
+        with its default arguments, including the ``max_memory_gib`` check. ``self.h_matrix`` is
+        never truncated, so the result depends only on ``atol`` here. The result carries the
         constant offset ``self.constant`` as ``energy_offset`` next to the Fock terms, which do
         not include it, and is also stored on ``self.h_fock``.
 
         Args:
             atol: Magnitude threshold above which matrix elements of ``self.h_matrix`` are
                 included in the sparse bosonic list. Mirrored off-diagonal elements are kept or
-                dropped together. Default: ``0.0`` (all nonzero entries)
+                dropped together. ``0.0`` keeps all nonzero entries. Default: ``1e-8``
 
         Returns:
             :class:`FockHamiltonian` whose ``terms`` are ``(coeff, bra_fock, ket_fock)`` tuples,
