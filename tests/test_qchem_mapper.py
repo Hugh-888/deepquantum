@@ -660,34 +660,41 @@ def test_scf_not_converged_warns(monkeypatch):
 
 
 @requires_qchem
-def test_no_files_are_written_or_read(monkeypatch, tmp_path):
-    import h5py
+def test_working_directory_is_not_written(monkeypatch, tmp_path):
+    import os
+
     from openfermion.chem import MolecularData
+    from pyscf import lib
 
     # OpenFermion's save() writes a temporary HDF5 file to the working directory, and its lazy
     # properties read arrays back from the file. Neither may happen, so an unwritable working
     # directory does not matter.
-    def no_file_access(*args, **kwargs):
-        raise AssertionError('no file may be written or read')
+    def no_openfermion_file(*args, **kwargs):
+        raise AssertionError('no OpenFermion HDF5 file may be written or read')
 
-    monkeypatch.setattr(MolecularData, 'save', no_file_access)
-    monkeypatch.setattr(MolecularData, 'get_from_file', no_file_access)
-    monkeypatch.setattr(h5py, 'File', no_file_access)
+    monkeypatch.setattr(MolecularData, 'save', no_openfermion_file)
+    monkeypatch.setattr(MolecularData, 'get_from_file', no_openfermion_file)
     monkeypatch.chdir(tmp_path)
     for multiplicity in (1, 3):
         mapper = make_mapper('lih', multiplicity=multiplicity, frozen_orbitals=[0], active_orbitals=[1, 2])
         mapper.fci_energy()
         mapper.construct_h_fermion()
         assert len(mapper.mapping().terms) > 0
+        # PySCF keeps its SCF checkpoint file in its temporary directory, not the working one.
+        chkfile = mapper.molecule._pyscf_data['scf'].chkfile
+        assert not chkfile or os.path.samefile(os.path.dirname(chkfile), lib.param.TMPDIR)
     assert list(tmp_path.iterdir()) == []
     assert Path.cwd() == tmp_path
 
 
 @requires_qchem
-def test_scf_matches_run_pyscf(tmp_path):
+def test_scf_matches_run_pyscf(monkeypatch, tmp_path):
     from openfermion.chem import MolecularData
     from openfermionpyscf import PyscfMolecularData, run_pyscf
 
+    # The upstream run_pyscf() reference writes a temporary HDF5 file to the working directory,
+    # so run it in tmp_path; the test then also passes from an unwritable working directory.
+    monkeypatch.chdir(tmp_path)
     # The SCF reproduces openfermionpyscf.run_pyscf without its file, within SCF rounding noise
     # (two run_pyscf calls on LiH already differ by about 1e-14).
     for name, multiplicity in (('h2', 1), ('h2', 3), ('lih', 1)):

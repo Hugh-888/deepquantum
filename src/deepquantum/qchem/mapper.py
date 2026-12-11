@@ -897,10 +897,13 @@ class FermionToBosonMapper:
         The molecular settings are read-only, so the result is shared by :meth:`construct_h_fermion`
         and :meth:`fci_energy`. It is stored on ``self.molecule`` and ``self.scf_converged``.
 
-        This follows the SCF part of ``openfermionpyscf.run_pyscf`` but keeps everything in memory:
-        ``run_pyscf`` always calls ``MolecularData.save()``, which first writes a randomly named
-        HDF5 file to the current working directory and so fails when it is not writable. No file is
-        written or read here, and the working directory is never changed.
+        This follows the SCF part of ``openfermionpyscf.run_pyscf`` but keeps the OpenFermion data
+        in memory: ``run_pyscf`` always calls ``MolecularData.save()``, which first writes a
+        randomly named HDF5 file to the current working directory and so fails when it is not
+        writable. Nothing is written to the caller's working directory, which is never changed, and
+        no OpenFermion HDF5 file is written or read. PySCF itself may still write temporary files
+        to the system temporary directory, e.g. its SCF checkpoint file (``chkfile``) and, for
+        large systems, intermediate integral files.
         """
         if self.molecule is not None:
             return self.molecule
