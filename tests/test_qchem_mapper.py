@@ -721,6 +721,36 @@ def test_fci_energy_targets_requested_spin_and_requires_convergence(monkeypatch)
 
 
 @requires_qchem
+def test_fci_energy_warns_about_memory_before_solving(monkeypatch):
+    import warnings
+
+    from pyscf import fci
+
+    # H2O/cc-pVDZ: the mapped 6 x 6 active space is small, but the full-system FCI has
+    # C(24, 5)**2 determinants and one CI vector needs 13.5 GiB.
+    h2o = [('O', (0.0, 0.0, 0.0)), ('H', (0.757, 0.586, 0.0)), ('H', (-0.757, 0.586, 0.0))]
+    mapper = make_mapper(geometry=h2o, basis='cc-pvdz', frozen_orbitals=range(4), active_orbitals=[4, 5])
+    assert mapper.construct_h_fermion().shape == (6, 6)
+
+    def no_solver(*args, **kwargs):
+        raise AssertionError('the FCI solver must not start in this test')
+
+    monkeypatch.setattr(fci, 'FCI', no_solver)
+    with (
+        pytest.warns(RuntimeWarning, match=r'1806590016 determinants .* one CI vector needs 13\.5 GiB'),
+        pytest.raises(AssertionError, match='must not start'),
+    ):
+        mapper.fci_energy()
+    assert mapper._fci_energy is None
+    monkeypatch.undo()
+
+    # A small FCI does not warn.
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', RuntimeWarning)
+        make_mapper('lih').fci_energy()
+
+
+@requires_qchem
 def test_fci_energy_falls_back_to_spin_constraint_only_when_needed(monkeypatch):
     from pyscf import fci
 

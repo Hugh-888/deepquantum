@@ -546,6 +546,29 @@ def _count_electrons(geometry: Sequence[tuple[str, Sequence[float]]], charge: in
     return n_protons - charge
 
 
+_FCI_MEMORY_WARNING_GIB = 4.0
+"""Estimated FCI solver memory in GiB above which :meth:`FermionToBosonMapper.fci_energy` warns."""
+
+
+def _warn_fci_memory(norb: int, nelec: tuple[int, int], max_space: int) -> None:
+    """Warn before a full-system FCI whose estimated Davidson memory exceeds ``_FCI_MEMORY_WARNING_GIB``.
+
+    PySCF only logs a message, which ``verbose = 0`` hides, when less than about 7.5 CI vectors fit.
+    """
+    n_det = math.comb(norb, nelec[0]) * math.comb(norb, nelec[1])
+    vector_gib = n_det * 8 / 2**30
+    solver_gib = (2 * max_space + 4) * vector_gib
+    if solver_gib > _FCI_MEMORY_WARNING_GIB:
+        warnings.warn(
+            f'The full-system FCI has {n_det} determinants ({nelec[0]} alpha and {nelec[1]} beta electrons in '
+            f'{norb} orbitals): one CI vector needs {vector_gib:.3g} GiB and the PySCF Davidson solver about '
+            f'{solver_gib:.3g} GiB. This is the cost of the FCI itself; it does not depend on the active space '
+            'or max_memory_gib.',
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
 def _validate_mapper_args(
     geometry: Sequence[tuple[str, Sequence[float]]],
     basis: str,
@@ -966,15 +989,25 @@ class FermionToBosonMapper:
         spin, its lowest eigenvalue may belong to another spin state, e.g. the singlet ground state
         of H2 when ``multiplicity=3``.
 
+        The cost grows with the number of determinants ``C(norb, n_alpha) * C(norb, n_beta)`` of
+        the whole molecule, whatever the active space. Before solving, the memory of the PySCF
+        Davidson solver is estimated as ``2 * max_space + 4`` CI vectors of 8 bytes per determinant
+        (``max_space = 12`` by default).
+
         Raises:
             RuntimeError: If the FCI solver does not converge or does not reach the requested
                 total spin, also with the spin constraint. Nothing is cached in that case.
+
+        Warns:
+            RuntimeWarning: Before solving, if the estimated solver memory exceeds
+                ``_FCI_MEMORY_WARNING_GIB`` (4 GiB). The calculation still runs.
         """
         if self._fci_energy is None:
             pyscf_data = self._run_scf()._pyscf_data
             from pyscf import fci
 
             mol, mo_coeff = pyscf_data['mol'], pyscf_data['scf'].mo_coeff
+            _warn_fci_memory(mo_coeff.shape[1], mol.nelec, fci.direct_spin1.FCISolver.max_space)
             spin = (self.multiplicity - 1) / 2
             target_ss = spin * (spin + 1)
             # The unconstrained solver finds the lowest state with the spin projection set by
