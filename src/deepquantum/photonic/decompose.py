@@ -136,6 +136,24 @@ def _derivative_levels(tensor: torch.Tensor) -> tuple[bool, bool]:
     return differentiable, vmapped
 
 
+def _plain_values(tensor: torch.Tensor) -> tuple[torch.Tensor, bool]:
+    """Return the values of a tensor without autograd or ``torch.func`` wrappers, and whether it is vmapped.
+
+    Each ``vmap`` level moves its batch dimension to the front, so the logical dimensions stay last. Call it, and
+    use the result, under ``torch._C._DisableFuncTorch()``: otherwise ``grad`` and ``jvp`` wrap the output of every
+    further operation again.
+    """
+    functorch = torch._C._functorch
+    vmapped = False
+    while functorch.is_functorch_wrapped_tensor(tensor):
+        if functorch.is_batchedtensor(tensor):
+            tensor = functorch.get_unwrapped(tensor).movedim(functorch.maybe_get_bdim(tensor), 0)
+            vmapped = True
+        else:
+            tensor = functorch.get_unwrapped(tensor)
+    return tensor.detach(), vmapped
+
+
 def _track_singular_pair(singular: torch.Tensor | None, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor | None:
     """Accumulate which batch entries eliminate a pair ``(a, b)`` with a (near-)zero entry.
 
@@ -366,19 +384,26 @@ class UnitaryDecomposer:
         self.method = method
 
     def _check_unitary(self, tensor: torch.Tensor) -> None:
-        """Warn if any matrix of the batch deviates from unitarity on average over its entries."""
+        """Warn if any matrix of the batch deviates from unitarity on average over its entries.
+
+        The check needs no derivatives, so it runs on the plain values with ``torch.func`` disabled. Under these
+        transforms, reading values back with ``tolist()`` fails in older PyTorch versions and ``nonzero()`` fails
+        under ``vmap``.
+        """
         n_dim = tensor.shape[-1]
         if n_dim == 0:
             return
         tol = 1e-5 if tensor.dtype == torch.complex64 else 1e-6
-        # Average within each matrix only, so unitary entries cannot dilute a non-unitary one.
-        if tensor.device.type == 'cpu' and not torch._C._functorch.is_functorch_wrapped_tensor(tensor):
-            # NumPy avoids the dispatch overhead of many small tensor operations on the CPU.
-            array = tensor.detach().resolve_conj().resolve_neg().numpy()
-            unitary_err = np.abs(array @ array.conj().swapaxes(-2, -1) - np.eye(n_dim)).mean(axis=(-2, -1))
-            bad = np.flatnonzero(unitary_err > tol).tolist()
-        else:
-            with torch.no_grad():
+        with torch._C._DisableFuncTorch():
+            tensor, vmapped = _plain_values(tensor)
+            tensor = tensor.reshape(-1, n_dim, n_dim)  # vmap adds leading dimensions
+            # Average within each matrix only, so unitary entries cannot dilute a non-unitary one.
+            if tensor.device.type == 'cpu':
+                # NumPy avoids the dispatch overhead of many small tensor operations on the CPU.
+                array = tensor.resolve_conj().resolve_neg().numpy()
+                unitary_err = np.abs(array @ array.conj().swapaxes(-2, -1) - np.eye(n_dim)).mean(axis=(-2, -1))
+                bad = np.flatnonzero(unitary_err > tol).tolist()
+            else:
                 eye = torch.eye(n_dim, dtype=tensor.real.dtype, device=tensor.device)
                 # Explicit real/imag Gram product avoids PyTorch MPS complex .mH matmul bugs.
                 gram_re = tensor.real @ tensor.real.mT + tensor.imag @ tensor.imag.mT
@@ -387,7 +412,8 @@ class UnitaryDecomposer:
                 bad = (unitary_err > tol).nonzero().flatten().tolist()
         if bad:
             where = ''
-            if self._batched:
+            # Under vmap the indices would refer to the internal layout, so they are only given for a plain batch.
+            if self._batched and not vmapped:
                 shown = ', '.join(str(i) for i in bad[:5]) + (', ...' if len(bad) > 5 else '')
                 where = f' (batch indices {shown})'
             warnings.warn(

@@ -591,9 +591,10 @@ def test_gradients_of_single_tensor_through_all_ad_modes(numpy_path_calls, metho
 
 
 def _unitarity_warnings(unitary):
+    """Unitarity warnings of decomposing ``unitary``, or of calling it when it is a function."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
-        dq.UnitaryDecomposer(unitary)
+        unitary() if callable(unitary) else dq.UnitaryDecomposer(unitary)
     return [str(w.message) for w in caught if 'Make sure the input matrix is unitary' in str(w.message)]
 
 
@@ -614,6 +615,46 @@ def test_batched_unitarity_check_per_matrix(dtype):
     big[-1, 3, 3] = 0.99
     messages = _unitarity_warnings(big)
     assert len(messages) == 1 and '(batch indices 63)' in messages[0]
+
+
+def _decomposed_angles(unitary, method='cssr'):
+    """All MZI angles followed by the diagonal phases, with a leading batch axis for a batch."""
+    info = dq.UnitaryDecomposer(unitary, method).decomp()[0]
+    angles = torch.stack([angle for entry in info['MZI_list'] for angle in entry[2:]], -1)
+    return torch.cat([angles, info['phase_angle']], -1)
+
+
+@pytest.mark.parametrize('scale', [1.0, 1.01])
+def test_unitarity_check_under_torch_func_transforms(scale):
+    # The check reads values back, which must work under grad, jvp and vmap on every supported PyTorch version.
+    def angle_sum(t):
+        return _decomposed_angles(scale * _unitary_path(t)).sum()
+
+    t = torch.tensor(0.3, dtype=torch.double)
+    n_expected = 0 if scale == 1.0 else 1
+    assert len(_unitarity_warnings(lambda: torch.func.grad(angle_sum)(t))) == n_expected
+    assert len(_unitarity_warnings(lambda: torch.func.jvp(angle_sum, (t,), (torch.ones_like(t),)))) == n_expected
+    messages = _unitarity_warnings(lambda: torch.func.vmap(angle_sum)(torch.tensor([0.1, 0.2, 0.3])))
+    assert len(messages) == n_expected
+    assert all('batch indices' not in message for message in messages)  # no indices into the vmap layout
+
+
+def test_vmap_matches_batched_decomposition():
+    u = torch.stack([torch.tensor(unitary_group.rvs(4, random_state=s), dtype=torch.cdouble) for s in (42, 43, 44)])
+    expected = _decomposed_angles(u, 'cssl')
+    vmapped = torch.func.vmap(lambda x: _decomposed_angles(x, 'cssl'))
+    torch.testing.assert_close(vmapped(u), expected, atol=1e-12, rtol=0)
+    in_dims_2 = torch.func.vmap(lambda x: _decomposed_angles(x, 'cssl'), in_dims=2)
+    torch.testing.assert_close(in_dims_2(u.permute(1, 2, 0)), expected, atol=1e-12, rtol=0)
+
+    # vmap(jacrev) through a singular rotation runs and matches the unbatched Jacobians. The singular-gradient
+    # warning is skipped under vmap, where it cannot read the values back.
+    theta = torch.tensor([0.0, 0.3], dtype=torch.double)
+    jac = torch.func.jacrev(lambda x: _decomposed_angles(_rotation_3x3(x)))
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        unbatched = torch.stack([jac(x) for x in theta])
+    assert not _singular_warnings(lambda: torch.testing.assert_close(torch.func.vmap(jac)(theta), unbatched))
 
 
 def test_decomposer_validation_and_warnings():
