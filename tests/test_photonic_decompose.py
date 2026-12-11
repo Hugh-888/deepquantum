@@ -598,3 +598,17 @@ def test_decomposer_and_clements_devices_and_dtypes(device, dtype, method, phi_f
     assert (data.device.type, data.dtype, data.shape) == (device, dtype, (2, 16))
     tol = 1e-4 if dtype == torch.float32 else 1e-11
     torch.testing.assert_close(cir(data=data), u_b, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize('method', ['cssr', 'cssl', 'cddr'])
+@pytest.mark.parametrize('kind', ['torch', 'torch_batch1', 'torch_batch2', 'torch_grad'])
+def test_decomposed_angles_stay_on_input_device(method, kind):
+    # Under another default device, every output follows the input instead, on the NumPy and PyTorch paths.
+    u, _ = _make_input(3, 36, 'torch' if kind == 'torch_grad' else kind)
+    u.requires_grad_(kind == 'torch_grad')
+    with torch.device('meta'):
+        info, dic_mzi, dic_pos = dq.UnitaryDecomposer(u, method).decomp()
+    tensors = [angle for entry in info['MZI_list'] for angle in entry[2:]]
+    tensors += [info['phase_angle'], info['phase_angle_ori'], *(item for items in dic_mzi.values() for item in items)]
+    tensors += [] if dic_pos is None else list(dic_pos.values())
+    assert {tensor.device for tensor in tensors} == {u.device}

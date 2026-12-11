@@ -508,11 +508,12 @@ class UnitaryDecomposer:
     ) -> tuple[dict[str, Any], dict[tuple[int, int], list[Any]], dict[tuple[int, int], Any] | None]:
         """Convert float outputs of the NumPy path to the tensor layout of the PyTorch path in one conversion.
 
-        Angles get the real dtype of the input and shape ``()``, or ``(1,)`` for a batch of one; ``dic_mzi`` items
-        get a trailing axis of size 2. All values are views of a single tensor instead of one tensor per angle.
+        Angles get the real dtype and the device of the input, regardless of the default device, and shape ``()``,
+        or ``(1,)`` for a batch of one; ``dic_mzi`` items get a trailing axis of size 2. All values are views of a
+        single tensor instead of one tensor per angle.
         """
         assert isinstance(self.unitary, torch.Tensor)
-        dtype = self.unitary.real.dtype
+        dtype, device = self.unitary.real.dtype, self.unitary.device
         lead = (1,) if self._batched else ()
         lists = [key for key in ('MZI_list', 'right', 'left') if key in info]
         # Clements entries kept on their side of the phase layer appear in two lists; convert each object once.
@@ -520,7 +521,7 @@ class UnitaryDecomposer:
         angles = [angle for entry in entries.values() for angle in entry[2:]]
         pairs = [angle for items in dic_mzi.values() for item in items for angle in item]
         positions = [] if dic_pos is None else list(dic_pos.values())
-        flat = torch.tensor(angles + pairs + positions, dtype=dtype)
+        flat = torch.tensor(angles + pairs + positions, dtype=dtype, device=device)
         n_angle, n_pair = len(angles), len(pairs)
         angle_views = iter(flat[:n_angle].view(-1, *lead).unbind(0))
         pair_views = iter(flat[n_angle : n_angle + n_pair].view(-1, *lead, 2).unbind(0))
@@ -532,7 +533,7 @@ class UnitaryDecomposer:
             converted[key] = [[entry[0], entry[1], *views[id(entry)]] for entry in info[key]]
         for key in ('phase_angle', 'phase_angle_ori'):
             if key in info:
-                converted[key] = torch.from_numpy(info[key]).to(dtype).reshape(*lead, -1)
+                converted[key] = torch.from_numpy(info[key]).to(dtype=dtype, device=device).reshape(*lead, -1)
         tensor_mzi: dict[tuple[int, int], list[Any]] = defaultdict(list)
         for key, items in dic_mzi.items():
             tensor_mzi[key] = [next(pair_views) for _ in items]
