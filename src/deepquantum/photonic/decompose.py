@@ -39,13 +39,45 @@ def _get_periods(method: str) -> tuple[float, float]:
     return 2 * np.pi, 2 * np.pi
 
 
+def _fold_period(angle: Any, period: Any) -> Any:
+    """Map values that reach ``period`` back to ``[0, period)`` in the precision of ``angle``.
+
+    Rounding can put an angle just below ``0`` or ``period`` exactly on ``period``, e.g. ``-1e-18 % (2 * pi)``, or
+    an angle just below ``period`` in ``float64`` on it after casting to ``float32``. Subtracting the period gives
+    ``0`` there and keeps the gradient.
+    """
+    if isinstance(angle, torch.Tensor):
+        return torch.where(angle >= period, angle - period, angle)
+    if isinstance(angle, np.ndarray):
+        return np.where(angle >= period, angle - period, angle)
+    return angle - period if angle >= period else angle
+
+
 def _period_cut(input_angle: Any, period: float = 2 * np.pi) -> Any:
     """Wrap an angle (Python float, NumPy array or PyTorch tensor) into ``[0, period)``."""
     if isinstance(input_angle, torch.Tensor):
-        return torch.remainder(input_angle, period)
+        return _fold_period(torch.remainder(input_angle, period), period)
     if isinstance(input_angle, np.ndarray):
-        return input_angle - np.floor(input_angle / period) * period
-    return float(input_angle - math.floor(input_angle / period) * period)
+        return _fold_period(input_angle - np.floor(input_angle / period) * period, period)
+    return _fold_period(float(input_angle - math.floor(input_angle / period) * period), period)
+
+
+def _wrap_mzi_angles(entries: list[list[Any]], method: str) -> None:
+    """Wrap ``phi`` and ``theta`` of each ``[mode_j, mode_i, phi, theta]`` entry in place.
+
+    All angles are wrapped together, which costs a few operations per decomposition instead of per MZI.
+    """
+    if not entries:
+        return
+    period_theta, period_phi = _get_periods(method)
+    if isinstance(entries[0][2], torch.Tensor):
+        phis = _period_cut(torch.stack([entry[2] for entry in entries]), period_phi).unbind(0)
+        thetas = _period_cut(torch.stack([entry[3] for entry in entries]), period_theta).unbind(0)
+    else:
+        phis = _period_cut(np.array([entry[2] for entry in entries]), period_phi).tolist()
+        thetas = _period_cut(np.array([entry[3] for entry in entries]), period_theta).tolist()
+    for entry, phi, theta in zip(entries, phis, thetas, strict=True):
+        entry[2], entry[3] = phi, theta
 
 
 def _calc_factor_inverse(method: str, phi: Any, theta: Any) -> Any:
@@ -389,7 +421,9 @@ class UnitaryDecomposer:
         tensor input, they are real tensors on its device, ``float32`` for ``complex64``/``float32`` inputs and
         ``float64`` otherwise, with shape ``()`` and ``(N,)``, or ``(batch,)`` and ``(batch, N)`` for a batch.
         ``theta`` and ``phi`` are wrapped to ``[0, period)`` with periods ``2 * pi`` or ``4 * pi`` depending on
-        the method, and phases of the diagonal layer to ``[0, 2 * pi)``.
+        the method (``phi`` of ``'cddr'`` has period ``4 * pi``), and phases of the diagonal layer to
+        ``[0, 2 * pi)``, in the precision of the output: a value that rounds to the period becomes ``0``. A single
+        matrix and a batch may give different but equivalent angles at such a boundary.
 
         Returns:
             ``(info, dic_mzi, dic_pos)`` where:
@@ -432,7 +466,6 @@ class UnitaryDecomposer:
         method = self.method
         n_dim = work.n
         info: dict[str, Any] = {'N': n_dim, 'method': method, 'MZI_list': []}
-        period_theta, period_phi = _get_periods(method)
         work.split('cols')
         for i in range(n_dim):
             ii = n_dim - 1 - i
@@ -441,8 +474,9 @@ class UnitaryDecomposer:
                 b = work.entry(ii, jj)
                 phi, theta = work.angles(a, b, negate_ratio=True, negate_phase=True)
                 work.rotate('cols', jj, ii, phi, theta, method, inverse=True, transpose=False)
-                info['MZI_list'].append([jj, ii, _period_cut(phi, period_phi), _period_cut(theta, period_theta)])
+                info['MZI_list'].append([jj, ii, phi, theta])
         work.join()
+        _wrap_mzi_angles(info['MZI_list'], method)
         info['phase_angle'] = _period_cut(work.phase_array(work.diagonal_phases()), 2 * np.pi)
         _warn_singular_gradient(work.singular)
         return info
@@ -458,7 +492,6 @@ class UnitaryDecomposer:
         left_mode = method[-1] == 'l'
         n_dim = work.n
         info: dict[str, Any] = {'N': n_dim, 'method': method, 'MZI_list': [], 'right': [], 'left': []}
-        period_theta, period_phi = _get_periods(method)
         for i in range(n_dim - 1):
             if i % 2:
                 work.split('rows')
@@ -487,15 +520,14 @@ class UnitaryDecomposer:
         phase_list = work.diagonal_phases()
         info['phase_angle_ori'] = work.phase_array(phase_list)
         kept, moved = (info['left'], info['right']) if left_mode else (info['right'], info['left'])
-        for entry in kept:
-            entry[2] = _period_cut(entry[2], period_phi)
-            entry[3] = _period_cut(entry[3], period_theta)
-            info['MZI_list'].append(entry)
+        # Kept entries are shared with 'right' or 'left' and wrapped there too; moved ones keep their raw angles.
+        info['MZI_list'].extend(kept)
         for jj, ii, phi, theta in reversed(moved):
             phi_, theta_, phase_list[jj], phase_list[ii] = _clements_diagonal_transform(
                 phi, theta, phase_list[jj], phase_list[ii], method
             )
-            info['MZI_list'].append([jj, ii, _period_cut(phi_, period_phi), _period_cut(theta_, period_theta)])
+            info['MZI_list'].append([jj, ii, phi_, theta_])
+        _wrap_mzi_angles(info['MZI_list'], method)
         info['phase_angle'] = _period_cut(work.phase_array(phase_list), 2 * np.pi)
         return info
 
@@ -509,18 +541,33 @@ class UnitaryDecomposer:
 
         Angles get the real dtype and the device of the input, regardless of the default device, and shape ``()``,
         or ``(1,)`` for a batch of one; ``dic_mzi`` items get a trailing axis of size 2. All values are views of a
-        single tensor instead of one tensor per angle.
+        single tensor instead of one tensor per angle. Wrapped angles stay in ``[0, period)`` in the precision of
+        the output.
         """
         assert isinstance(self.unitary, torch.Tensor)
         dtype, device = self.unitary.real.dtype, self.unitary.device
         lead = (1,) if self._batched else ()
+        period_theta, period_phi = _get_periods(info['method'])
         lists = [key for key in ('MZI_list', 'right', 'left') if key in info]
         # Clements entries kept on their side of the phase layer appear in two lists; convert each object once.
         entries = {id(entry): entry for key in lists for entry in info[key]}
+        # Only MZI_list is wrapped; the moved entries of 'right' or 'left' keep their raw angles.
+        wrapped = {id(entry) for entry in info['MZI_list']}
         angles = [angle for entry in entries.values() for angle in entry[2:]]
         pairs = [angle for items in dic_mzi.values() for item in items for angle in item]
         positions = [] if dic_pos is None else list(dic_pos.values())
-        flat = torch.tensor(angles + pairs + positions, dtype=dtype, device=device)
+        np_dtype = np.float64 if dtype == torch.float64 else np.float32  # complex128 or complex64 input
+        values = np.array(angles + pairs + positions, dtype=np_dtype)
+        if np_dtype != np.float64:
+            # A wrapped float64 angle just below its period can round up to the period in float32.
+            periods = [
+                period
+                for key in entries
+                for period in ((period_phi, period_theta) if key in wrapped else (math.inf, math.inf))
+            ]
+            periods += [period_phi, period_theta] * (len(pairs) // 2) + [2 * np.pi] * len(positions)
+            values = _fold_period(values, np.array(periods, dtype=np_dtype))
+        flat = torch.from_numpy(values).to(device=device)
         n_angle, n_pair = len(angles), len(pairs)
         angle_views = iter(flat[:n_angle].view(-1, *lead).unbind(0))
         pair_views = iter(flat[n_angle : n_angle + n_pair].view(-1, *lead, 2).unbind(0))
@@ -532,7 +579,10 @@ class UnitaryDecomposer:
             converted[key] = [[entry[0], entry[1], *views[id(entry)]] for entry in info[key]]
         for key in ('phase_angle', 'phase_angle_ori'):
             if key in info:
-                converted[key] = torch.from_numpy(info[key]).to(dtype=dtype, device=device).reshape(*lead, -1)
+                phases = info[key].astype(np_dtype)
+                if key == 'phase_angle' and np_dtype != np.float64:
+                    phases = _fold_period(phases, np_dtype(2 * np.pi))
+                converted[key] = torch.from_numpy(phases).to(device=device).reshape(*lead, -1)
         tensor_mzi: dict[tuple[int, int], list[Any]] = defaultdict(list)
         for key, items in dic_mzi.items():
             tensor_mzi[key] = [next(pair_views) for _ in items]

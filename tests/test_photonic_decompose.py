@@ -56,7 +56,10 @@ def _mzi_matrix_np(jj: int, ii: int, phi: float, theta: float, n_dim: int, metho
 
 
 def _value(angle, idx: int | None) -> float:
-    return float(angle[idx] if idx is not None else angle) if isinstance(angle, torch.Tensor) else float(angle)
+    if isinstance(angle, torch.Tensor):
+        angle = angle.detach()
+        return float(angle[idx] if idx is not None else angle)
+    return float(angle)
 
 
 def _reconstruct(info: dict, idx: int | None = None) -> np.ndarray:
@@ -142,6 +145,61 @@ def test_all_methods_reconstruct_unitary(method, nmode, kind):
             assert [values(dic_pos[(mode, k)]) for k in range(len(column))] == column
     else:
         assert dic_pos is None
+
+
+def _boundary_unitaries(nmode: int) -> dict[str, np.ndarray]:
+    """Unitaries whose angles land on 0 or a period, where rounding can push them onto the upper bound."""
+    eye = np.eye(nmode, dtype=np.complex128)
+    return {
+        'identity': eye,
+        'minus_identity': -eye,
+        'cyclic_permutation': eye[np.roll(np.arange(nmode), 1)],
+        'tiny_negative_phase': np.diag(np.exp(-1e-18j * np.ones(nmode))),
+        'real_orthogonal': np.linalg.qr(np.random.default_rng(nmode).normal(size=(nmode, nmode)))[0].astype(complex),
+    }
+
+
+@pytest.mark.parametrize('method', _METHODS)
+@pytest.mark.parametrize(
+    'kind', ['numpy', 'torch64', 'torch32', 'torch64_batch2', 'torch32_batch2', 'torch64_grad', 'torch32_grad']
+)
+def test_angles_stay_in_period_range(method, kind):
+    # Single matrices and batches may pick different equivalent angles at a boundary, so check each result by its
+    # range in the output precision and by the rebuilt unitary. phi has period 4 * pi with double outer arms and
+    # 2 * pi otherwise, theta = 2 * atan2(|a|, |b|) lies in [0, pi], and the diagonal phases in [0, 2 * pi).
+    period_phi = 4 * np.pi if method[1] == 'd' else 2 * np.pi
+    for nmode in (1, 2, 3, 4):
+        for name, u in _boundary_unitaries(nmode).items():
+            if kind == 'numpy':
+                unitary, batch = u, None
+            else:
+                dtype = torch.cdouble if kind.startswith('torch64') else torch.cfloat
+                unitary = torch.tensor(u, dtype=dtype)
+                batch = 2 if kind.endswith('batch2') else None
+                unitary = unitary.repeat(2, 1, 1) if batch else unitary.requires_grad_(kind.endswith('grad'))
+            with warnings.catch_warnings():
+                warnings.simplefilter('ignore')  # zero entries warn for inputs that require gradients
+                info, _, dic_pos = dq.UnitaryDecomposer(unitary, method).decomp()
+
+            def in_range(angle, upper, closed=False):
+                angle = torch.as_tensor(angle).detach()
+                upper = torch.tensor(upper, dtype=angle.dtype)
+                return bool(((angle >= 0) & ((angle <= upper) if closed else (angle < upper))).all())
+
+            msg = f'{name}, nmode={nmode}'
+            for _, _, phi, theta in info['MZI_list']:
+                assert in_range(phi, period_phi), msg
+                assert in_range(theta, np.pi, closed=True), msg
+            assert in_range(info['phase_angle'], 2 * np.pi), msg
+            for value in (dic_pos or {}).values():
+                assert in_range(value, 2 * np.pi), msg
+            atol = 1e-5 if kind.startswith('torch32') else 1e-12
+            for idx in range(batch) if batch else [None]:
+                np.testing.assert_allclose(_reconstruct(info, idx), u, atol=atol, err_msg=msg)
+
+    # Review case: the phase of exp(-1e-18j) rounds to exactly 2 * pi before it is folded back to 0.
+    phase = dq.UnitaryDecomposer(np.array([[np.exp(-1e-18j)]]), method).decomp()[0]['phase_angle'][0]
+    assert 0 <= phase < 2 * np.pi
 
 
 def _reference_unitary_4():
