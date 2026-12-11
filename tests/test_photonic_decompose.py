@@ -556,30 +556,20 @@ def test_single_cpu_tensor_without_derivatives_uses_numpy_path(numpy_path_calls,
         torch.testing.assert_close(fast[2][key], reference[2][key].detach(), atol=tol, rtol=0)
 
 
-def test_differentiable_inputs_use_pytorch_path(numpy_path_calls):
-    t = torch.tensor(0.3, dtype=torch.double)
-    # Reverse mode, torch.func transforms and forward-mode dual tensors all keep the PyTorch path.
-    _angle_sum(t.clone().requires_grad_()).backward()
-    torch.func.grad(_angle_sum)(t)
-    torch.func.jacrev(_angle_sum)(t)
-    torch.func.jvp(_angle_sum, (t,), (torch.ones_like(t),))
-    import torch.autograd.forward_ad as fwad
-
-    with fwad.dual_level():
-        fwad.unpack_dual(_angle_sum(fwad.make_dual(t, torch.ones_like(t))))
-    assert not numpy_path_calls
-    # A batch of more than one stays on the PyTorch path as well.
-    dq.UnitaryDecomposer(_unitary_path(t).repeat(2, 1, 1), 'cssr').decomp()
+def test_batch_uses_pytorch_path(numpy_path_calls):
+    dq.UnitaryDecomposer(_unitary_path(torch.tensor(0.3, dtype=torch.double)).repeat(2, 1, 1), 'cssr').decomp()
     assert not numpy_path_calls
 
 
 @pytest.mark.parametrize('method', ['cssr', 'cssl', 'rddl'])
-def test_gradients_of_single_tensor_through_all_ad_modes(method):
+def test_gradients_of_single_tensor_through_all_ad_modes(numpy_path_calls, method):
     import torch.autograd.forward_ad as fwad
 
     t = torch.tensor(0.3, dtype=torch.double)
     h = 1e-6
     expected = (_angle_sum(t + h, method) - _angle_sum(t - h, method)) / (2 * h)
+    # The finite difference itself runs on the NumPy path; every differentiable call below keeps the PyTorch path.
+    assert len(numpy_path_calls) == 2
 
     t_grad = t.clone().requires_grad_()
     _angle_sum(t_grad, method).backward()
@@ -592,6 +582,7 @@ def test_gradients_of_single_tensor_through_all_ad_modes(method):
         'func.jvp': torch.func.jvp(lambda x: _angle_sum(x, method), (t,), (torch.ones_like(t),))[1],
         'forward_ad': dual,
     }
+    assert len(numpy_path_calls) == 2
     for name, value in results.items():
         torch.testing.assert_close(value, expected, atol=1e-6, rtol=1e-6, msg=name)
 

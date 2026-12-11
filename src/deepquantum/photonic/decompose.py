@@ -443,6 +443,7 @@ class UnitaryDecomposer:
         transpose = method[0] == 'r' and method[-1] == 'l'
         # Called directly here so that the singular-gradient warning points at the caller of decomp().
         eliminate = self._decomp_c if method[0] == 'c' else self._decomp_r
+        floats_to_tensors = False
         if not self._is_torch:
             assert isinstance(self.unitary, np.ndarray)
             info = eliminate(_NumpyWork(self.unitary, transpose))
@@ -450,8 +451,7 @@ class UnitaryDecomposer:
             assert isinstance(self.unitary, torch.Tensor)
             matrix = self.unitary[0].detach().resolve_conj().resolve_neg().numpy()
             info = eliminate(_NumpyWork(matrix, transpose))
-            dic_mzi = self.sort_mzi(info)
-            return self._floats_to_tensors(info, dic_mzi, self.ps_pos(dic_mzi, info['phase_angle']))
+            floats_to_tensors = True
         else:
             assert isinstance(self.unitary, torch.Tensor)
             info = eliminate(_TorchWork(self.unitary, transpose))
@@ -459,6 +459,8 @@ class UnitaryDecomposer:
                 info = self._convert_info(info, lambda t: t.squeeze(0), lambda t: t.squeeze(0))
         dic_mzi = self.sort_mzi(info)
         dic_pos = self.ps_pos(dic_mzi, info['phase_angle'])
+        if floats_to_tensors:
+            return self._floats_to_tensors(info, dic_mzi, dic_pos)
         return info, dic_mzi, dic_pos
 
     def _decomp_r(self, work: _NumpyWork | _TorchWork) -> dict[str, Any]:
