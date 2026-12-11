@@ -843,7 +843,9 @@ class FermionToBosonMapper:
 
         Returns:
             Real symmetric NumPy array of shape ``(C(m, n), C(m, n))`` representing the active-space
-            fermionic Hamiltonian without the constant offset, in Hartree.
+            fermionic Hamiltonian without the constant offset, in Hartree. It is ``self.h_matrix``
+            itself, not a copy, and read-only, so :meth:`mapping` always uses the matrix as built;
+            use e.g. ``h + c * np.eye(len(h))`` or ``h.copy()`` for a modified matrix.
 
         Warns:
             RuntimeWarning: If the PySCF SCF calculation does not converge.
@@ -875,6 +877,9 @@ class FermionToBosonMapper:
             pyscf_data['mol'], pyscf_data['scf'], self.frozen_orbitals, active_orbitals, two_body=self.n >= 2
         )
         h_matrix, basis_f = _assemble_hamiltonian_matrix(*_spin_orbital_terms(h1, eri), self.n, m)
+        # Returned without copying, so it is read-only: an in-place change such as ``h += ...``
+        # would otherwise also change the cached matrix used by later mapping() calls.
+        h_matrix.flags.writeable = False
 
         self._resolved_active_orbitals = active_orbitals
         self.constant = constant

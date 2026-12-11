@@ -409,6 +409,25 @@ def test_h2_end_to_end_matches_fci_and_dms_reconstruction():
 
 
 @requires_qchem
+def test_returned_matrix_is_read_only_cache():
+    mapper = make_mapper()
+    h = mapper.construct_h_fermion()
+    expected = mapper.mapping()
+    # The cached matrix itself is returned, without a copy, and cannot be changed in place, so
+    # adding the constant cannot leak into the Fock terms that already carry energy_offset.
+    assert h is mapper.h_matrix
+    assert not h.flags.writeable
+    with pytest.raises(ValueError, match='read-only'):
+        h += mapper.constant * np.eye(len(h))
+    shifted = h + mapper.constant * np.eye(len(h))
+    assert shifted.flags.writeable
+    assert not np.shares_memory(shifted, h)
+    result = mapper.mapping()
+    assert result.terms == expected.terms
+    assert result.energy_offset == expected.energy_offset == mapper.constant
+
+
+@requires_qchem
 def test_constant_below_openfermion_tolerance_is_kept():
     # At this bond length nuclear repulsion and frozen-core energy almost cancel. OpenFermion
     # drops the 3.9e-9 Hartree constant when building the FermionOperator.
