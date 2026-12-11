@@ -86,6 +86,24 @@ def _mzi_block(phi: Any, theta: Any, method: str, *, inverse: bool, transpose: b
     return m00, m01, m10, m11
 
 
+def _derivative_levels(tensor: torch.Tensor) -> tuple[bool, bool]:
+    """Return ``(differentiable, vmapped)`` for a tensor, looking through ``torch.func`` wrappers.
+
+    ``differentiable`` is true when derivatives may flow through the tensor: ``requires_grad`` under grad mode,
+    a forward-mode dual tensor, or a ``torch.func`` grad or jvp level. ``vmapped`` is true under ``torch.func.vmap``,
+    where values cannot be read back to Python.
+    """
+    functorch = torch._C._functorch
+    differentiable = tensor.requires_grad and torch.is_grad_enabled()
+    differentiable = differentiable or torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
+    vmapped = False
+    while functorch.is_functorch_wrapped_tensor(tensor):
+        differentiable = differentiable or functorch.is_gradtrackingtensor(tensor)
+        vmapped = vmapped or functorch.is_batchedtensor(tensor)
+        tensor = functorch.get_unwrapped(tensor)
+    return differentiable, vmapped
+
+
 def _track_singular_pair(singular: torch.Tensor | None, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor | None:
     """Accumulate which batch entries eliminate a pair ``(a, b)`` with a (near-)zero entry.
 
@@ -192,7 +210,9 @@ class _TorchWork:
         self.n = self.matrix.shape[-1]
         self.parts: list[torch.Tensor] = []
         self.axis = ''
-        self.track = unitary.requires_grad and torch.is_grad_enabled()
+        # Track singular pairs whenever derivatives may flow, except under vmap where the check cannot sync.
+        differentiable, vmapped = _derivative_levels(unitary)
+        self.track = differentiable and not vmapped
         self.singular: torch.Tensor | None = None
 
     def split(self, axis: str) -> None:
@@ -209,10 +229,15 @@ class _TorchWork:
     def angles(
         self, a: torch.Tensor, b: torch.Tensor, *, negate_ratio: bool, negate_phase: bool
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return ``(phi, theta)`` with ``phi = +-angle(+-a / b)`` and ``theta = 2 * atan2(|a|, |b|)``."""
+        """Return ``(phi, theta)`` with ``phi = +-angle(+-a / b)`` and ``theta = 2 * atan2(|a|, |b|)``.
+
+        The phase is taken from the unit-modulus ``sgn(a) * conj(sgn(b))``: the backward of ``angle(z)`` divides
+        by ``|z|**2``, which overflows in single precision for a small ``z = a * conj(b)`` and gives ``nan``.
+        """
         if self.track:
             self.singular = _track_singular_pair(self.singular, a, b)
-        q = torch.where(b == 0, a, a * b.conj())  # phase of a / b without dividing
+        sgn_a = torch.sgn(a)
+        q = torch.where(b == 0, sgn_a, sgn_a * torch.sgn(b).conj())  # phase of a / b without dividing
         phase = torch.angle(-q if negate_ratio else q)
         return (-phase if negate_phase else phase), 2 * torch.atan2(a.abs(), b.abs())
 
@@ -263,8 +288,9 @@ class UnitaryDecomposer:
     MZI takes ``theta = 2 * atan2(|a|, |b|)`` and a phase from ``angle(a)`` and ``angle(b)``, i.e. polar
     coordinates of ``a / b``. When ``a`` or ``b`` vanishes, as for identity, permutation or block-diagonal
     unitaries, the angles are still valid but only have direction-dependent derivatives, so reverse-mode
-    gradients there are not defined and can be wrong. A ``UserWarning`` is emitted when an input that
-    requires gradients hits such a pair.
+    gradients there are not defined and can be wrong. A ``UserWarning`` is emitted when such a pair is hit by an
+    input that carries derivatives, i.e. one that requires gradients, a forward-mode dual tensor, or an input of
+    ``torch.func`` transforms such as ``grad``, ``jacrev`` and ``jvp`` (the check is skipped under ``vmap``).
 
     Args:
         unitary: The unitary matrix (``(N, N)``) or batch of unitary matrices (``(batch, N, N)``
@@ -350,11 +376,9 @@ class UnitaryDecomposer:
         assert isinstance(tensor, torch.Tensor)
         if tensor.shape[0] != 1 or tensor.device.type != 'cpu' or type(tensor) is not torch.Tensor:
             return True
-        if tensor.requires_grad and torch.is_grad_enabled():
-            return True
         if torch._C._functorch.is_functorch_wrapped_tensor(tensor):
             return True
-        return torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
+        return _derivative_levels(tensor)[0]
 
     def decomp(
         self,

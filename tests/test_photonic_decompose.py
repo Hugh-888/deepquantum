@@ -368,13 +368,21 @@ def test_autograd_through_decomposer_and_clements(method, phi_first):
     torch.testing.assert_close(theta.grad, -torch.cos(theta.detach()), atol=1e-10, rtol=1e-10)
 
 
+def _singular_warnings(fn):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        fn()
+    return [w for w in caught if 'zero entry during the decomposition' in str(w.message)]
+
+
 @pytest.mark.parametrize('method', ['cssr', 'cssl', 'rssr', 'cddl'])
 def test_singular_gradient_warning(method):
     def warnings_of(unitary):
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter('always')
-            dq.UnitaryDecomposer(unitary, method).decomp()
-        return [w for w in caught if 'zero entry during the decomposition' in str(w.message)]
+        return _singular_warnings(lambda: dq.UnitaryDecomposer(unitary, method).decomp())
+
+    def angles(unitary):
+        info = dq.UnitaryDecomposer(unitary, method).decomp()[0]
+        return torch.stack([angle for entry in info['MZI_list'] for angle in entry[2:]])
 
     # Zero entries with gradients: the review case theta = 0 and a permutation.
     theta = torch.tensor([0.0], dtype=torch.double, requires_grad=True)
@@ -382,13 +390,46 @@ def test_singular_gradient_warning(method):
     perm = torch.eye(4, dtype=torch.cdouble)[[2, 0, 3, 1]].requires_grad_()
     assert warnings_of(perm)
 
+    # Forward-mode derivatives at zero entries warn as well: torch.func.jvp and forward-mode dual tensors.
+    import torch.autograd.forward_ad as fwad
+
+    perm, tangent = perm.detach(), torch.ones_like(perm)
+    assert _singular_warnings(lambda: torch.func.jvp(angles, (perm,), (tangent,)))
+    with fwad.dual_level():
+        assert warnings_of(fwad.make_dual(perm, tangent))
+
     # No warning without gradients, under no_grad, for NumPy input, or for a generic unitary.
     assert not warnings_of(_rotation_3x3(theta.detach()))
     with torch.no_grad():
-        assert not warnings_of(perm)
+        assert not warnings_of(perm.requires_grad_())
     assert not warnings_of(perm.detach().numpy())
-    u = torch.tensor(unitary_group.rvs(5, random_state=11), dtype=torch.cdouble, requires_grad=True)
-    assert not warnings_of(u)
+    u = torch.tensor(unitary_group.rvs(5, random_state=11), dtype=torch.cdouble)
+    assert not warnings_of(u.requires_grad_())
+    assert not _singular_warnings(lambda: torch.func.jvp(angles, (u.detach(),), (torch.ones_like(u),)))
+
+
+def _coupler(t):
+    c, s = t.cos(), 1j * t.sin()
+    return torch.stack([c, s, s, c]).reshape(2, 2)
+
+
+@pytest.mark.parametrize('method', _METHODS)
+@pytest.mark.parametrize('dtype', [torch.float32, torch.float64])
+@pytest.mark.parametrize('t0', [1e-20, 1e-30])
+def test_weak_coupling_gradient_is_finite(method, dtype, t0):
+    # Both entries of the eliminated pair are nonzero, but |a * conj(b)|**2 underflows in single precision.
+    t = torch.tensor(t0, dtype=dtype, requires_grad=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')  # |b| is below the tolerance of the singular-gradient warning
+        info = dq.UnitaryDecomposer(_coupler(t), method).decomp()[0]
+    phi, theta = info['MZI_list'][0][2:]
+    grads = [torch.autograd.grad(angle, t, retain_graph=True)[0] for angle in (phi, theta, *info['phase_angle'])]
+    assert all(torch.isfinite(grad) for grad in grads)
+    if method == 'cssr':
+        # phi stays at 3 * pi / 2 near t0 and theta = pi - 2 * t for t > 0.
+        torch.testing.assert_close(phi.detach(), torch.tensor(1.5 * np.pi, dtype=dtype))
+        assert grads[0].item() == 0
+        assert grads[1].item() == -2
 
 
 # NumPy fast path for single CPU tensors and the PyTorch path for anything differentiable
