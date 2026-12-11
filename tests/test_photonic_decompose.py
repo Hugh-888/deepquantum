@@ -119,10 +119,27 @@ def test_all_methods_reconstruct_unitary(method, nmode, kind):
     else:
         assert info['phase_angle'].shape == (*batch_shape, nmode)
         assert all(item.shape == (*batch_shape, 2) for items in dic_mzi.values() for item in items)
+
+    def values(angle):
+        return torch.as_tensor(angle, dtype=torch.double).detach().reshape(-1).tolist()
+
+    # dic_mzi groups MZI_list by mode pair in its order, as [phi, theta] for every method.
+    grouped = {}
+    for jj, ii, phi, theta in info['MZI_list']:
+        grouped.setdefault((jj, ii), []).append([values(phi), values(theta)])
+    pairs = {key: [torch.as_tensor(item, dtype=torch.double) for item in items] for key, items in dic_mzi.items()}
+    assert {key: [[values(p[..., 0]), values(p[..., 1])] for p in items] for key, items in pairs.items()} == grouped
+
     if method in ('cssr', 'cssl'):
         assert len(dic_pos) == nmode * nmode
         for value in dic_pos.values():
             assert isinstance(value, float) if kind == 'numpy' else value.shape == batch_shape
+        # Columns along the light path: phi_1, theta_1, ..., alpha for cssr and alpha, theta_K, phi_K, ... for cssl.
+        for mode in range(nmode):
+            angles = [angle for item in grouped.get((mode, mode + 1), []) for angle in item]
+            alpha = values(info['phase_angle'][..., mode])
+            column = [*angles, alpha] if method == 'cssr' else [alpha, *reversed(angles)]
+            assert [values(dic_pos[(mode, k)]) for k in range(len(column))] == column
     else:
         assert dic_pos is None
 

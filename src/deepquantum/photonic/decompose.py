@@ -397,9 +397,8 @@ class UnitaryDecomposer:
               ``'right'`` and ``'phase_angle_ori'`` for Clements). Each entry of ``'MZI_list'`` is
               ``[mode_j, mode_i, phi, theta]``, in the order ``M_1, ..., M_K`` of the class formula, and
               ``'phase_angle'`` holds the phases of ``D``.
-            - ``dic_mzi`` maps each mode pair ``(mode_j, mode_i)`` to its MZIs, each as ``[phi, theta]`` (a list
-              for floats, a tensor with a trailing axis of size 2 otherwise). For ``'cssl'`` they are
-              ``[theta, phi]`` in circuit order.
+            - ``dic_mzi`` maps each mode pair ``(mode_j, mode_i)`` to its MZIs in the order of ``'MZI_list'``,
+              each as ``[phi, theta]`` (a list for floats, a tensor with a trailing axis of size 2 otherwise).
             - ``dic_pos`` maps ``(mode, column)`` to the angle of each phase shifter in the column order of
               :class:`~deepquantum.photonic.ansatz.Clements` for ``'cssr'`` and ``'cssl'``, for use with
               :meth:`~deepquantum.photonic.ansatz.Clements.dict2data`, and is ``None`` for other methods.
@@ -555,24 +554,25 @@ class UnitaryDecomposer:
         return converted
 
     def sort_mzi(self, mzi_info: dict[str, Any]) -> dict[tuple[int, int], list[Any]]:
-        """Sort MZI parameters by waveguide pair for plotting and circuit encoding.
+        """Group MZI parameters by waveguide pair, keeping their order in ``'MZI_list'``.
 
-        Each entry is ``[phi, theta]`` (``[theta, phi]`` for ``'cssl'``, in circuit order), as a list of floats
-        for float angles or a tensor with a trailing axis of size 2 for tensor angles.
+        Each entry is ``[phi, theta]``, as a list of floats for float angles or a tensor with a trailing axis of
+        size 2 for tensor angles.
         """
         dic_mzi: dict[tuple[int, int], list[Any]] = defaultdict(list)
         for jj, ii, phi, theta in mzi_info['MZI_list']:
-            pair = (theta, phi) if self.method == 'cssl' else (phi, theta)
+            pair = (phi, theta)
             dic_mzi[(jj, ii)].append(torch.stack(pair, dim=-1) if isinstance(phi, torch.Tensor) else list(pair))
-        if self.method == 'cssl':
-            for items in dic_mzi.values():
-                items.reverse()
         return dic_mzi
 
     def ps_pos(
         self, dic_mzi: dict[tuple[int, int], list[Any]], phase_angle: np.ndarray | torch.Tensor
     ) -> dict[tuple[int, int], Any] | None:
         """Label the ``(mode, column)`` position of each phase shifter for ``'cssr'`` and ``'cssl'``.
+
+        Columns follow the light path. With the MZIs ``[phi_k, theta_k]`` of a mode pair in ``dic_mzi`` order and
+        the diagonal phase ``alpha`` of the mode, ``'cssr'`` gives ``phi_1, theta_1, ..., phi_K, theta_K, alpha``
+        and ``'cssl'`` gives the reverse ``alpha, theta_K, phi_K, ..., theta_1, phi_1``.
 
         Float angles give float values; tensor angles give tensors with the leading batch shape of
         ``phase_angle``. Other methods return ``None``.
@@ -587,7 +587,7 @@ class UnitaryDecomposer:
         for mode in range(phase_angle.shape[-1]):
             angles = [angle for item in dic_mzi.get((mode, mode + 1), []) for angle in split(item)]
             phase = phase_angle[..., mode] if isinstance(phase_angle, torch.Tensor) else float(phase_angle[mode])
-            column = angles + [phase] if self.method == 'cssr' else [phase] + angles
+            column = angles + [phase] if self.method == 'cssr' else [phase, *reversed(angles)]
             for k, angle in enumerate(column):
                 dic_pos[(mode, k)] = angle
         return dic_pos
