@@ -277,6 +277,27 @@ def _compute_hamiltonian_matrix(
         ``(C(m, n), C(m, n))``, ``basis`` is the ordered list of ``n``-electron Slater determinants,
         and ``constant`` is the scalar term of ``fermion_op``.
     """
+    h_integrals, v_integrals, constant = _extract_integrals(fermion_op, imag_atol=imag_atol)
+    h_matrix, basis = _assemble_hamiltonian_matrix(h_integrals, v_integrals, n, m, atol=atol)
+    return h_matrix, basis, constant
+
+
+def _assemble_hamiltonian_matrix(
+    h_integrals: dict[tuple[int, int], float],
+    v_integrals: dict[tuple[int, int, int, int], float],
+    n: int,
+    m: int,
+    *,
+    atol: float = 0.0,
+) -> tuple[np.ndarray, list[FermionState]]:
+    r"""Assemble :math:`\sum h_{pq} f^\dagger_p f_q + \sum v_{pqrs} f^\dagger_p f^\dagger_q f_r f_s` in the subspace.
+
+    The terms are given by spin-orbital index, and the matrix is symmetrized and truncated as in
+    :func:`_compute_hamiltonian_matrix`.
+
+    Returns:
+        ``(h_matrix, basis)`` with the ordered ``n``-electron Slater determinants of ``m`` spin orbitals.
+    """
     if not _is_strict_int(n) or n < 0:
         raise ValueError('The number of active electrons n must be a non-negative integer.')
     if not _is_strict_int(m) or m < n:
@@ -286,8 +307,6 @@ def _compute_hamiltonian_matrix(
     basis = list(combinations(range(m), n))
     basis_to_idx = {state: idx for idx, state in enumerate(basis)}
     dim = len(basis)
-
-    h_integrals, v_integrals, constant = _extract_integrals(fermion_op, imag_atol=imag_atol)
     h_matrix = np.zeros((dim, dim), dtype=np.float64)
 
     for (p, q), h_pq in h_integrals.items():
@@ -309,7 +328,93 @@ def _compute_hamiltonian_matrix(
                 h_matrix[basis_to_idx[bra], j] += v_pqrs * sign
 
     _symmetrize_and_truncate_inplace(h_matrix, atol)
-    return h_matrix, basis, constant
+    return h_matrix, basis
+
+
+_INTEGRAL_NOISE_FACTOR = 1e3
+"""Integrals at most ``_INTEGRAL_NOISE_FACTOR * eps * max|integral|`` are rounding noise of the
+AO-to-MO transformation (about ``2e-13`` relative), e.g. integrals that vanish by symmetry."""
+
+
+def _drop_integral_noise(integrals: np.ndarray) -> np.ndarray:
+    """Set integrals at the double-precision noise level of the largest one to exactly zero."""
+    if integrals.size == 0:
+        return integrals
+    floor = _INTEGRAL_NOISE_FACTOR * np.finfo(np.float64).eps * float(np.abs(integrals).max())
+    integrals[np.abs(integrals) <= floor] = 0.0
+    return integrals
+
+
+def _active_space_integrals(
+    pyscf_molecule: Any,
+    scf: Any,
+    frozen_orbitals: Sequence[int],
+    active_orbitals: Sequence[int],
+    *,
+    two_body: bool,
+) -> tuple[float, np.ndarray, np.ndarray | None]:
+    """Compute the active-space integrals of the SCF orbitals with PySCF.
+
+    The doubly occupied ``frozen_orbitals`` are folded into the constant and the one-body
+    integrals through their Coulomb and exchange potential. Only the active orbitals are
+    transformed for the two-body integrals, which are skipped when ``two_body`` is False. Apart from
+    :func:`_drop_integral_noise`, no integral is truncated.
+
+    Returns:
+        ``(constant, h1, eri)``: nuclear repulsion plus frozen-core energy, the ``(n, n)`` one-body
+        integrals and the ``(n, n, n, n)`` two-body integrals ``eri[p, q, r, s] = (ps|qr)`` (OpenFermion
+        order, ``None`` unless ``two_body``) over the ``n`` active spatial orbitals.
+    """
+    from pyscf import ao2mo
+
+    mo_coeff = scf.mo_coeff
+    hcore = scf.get_hcore()
+    constant = float(pyscf_molecule.energy_nuc())
+    if frozen_orbitals:
+        c_core = mo_coeff[:, list(frozen_orbitals)]
+        dm_core = 2.0 * c_core @ c_core.T
+        vj, vk = scf.get_jk(pyscf_molecule, dm_core)
+        v_core = vj - 0.5 * vk
+        constant += float(np.einsum('ij,ji->', dm_core, hcore + 0.5 * v_core))
+        hcore = hcore + v_core
+    c_act = mo_coeff[:, list(active_orbitals)]
+    h1 = _drop_integral_noise(c_act.T @ hcore @ c_act)
+    eri = None
+    if two_body:
+        n_act = c_act.shape[1]
+        eri_source = scf._eri if getattr(scf, '_eri', None) is not None else pyscf_molecule
+        eri_chem = ao2mo.restore(1, ao2mo.full(eri_source, c_act), n_act)
+        eri = _drop_integral_noise(np.ascontiguousarray(eri_chem.transpose(0, 2, 3, 1)))
+    return constant, h1, eri
+
+
+def _spin_orbital_terms(
+    h1: np.ndarray,
+    eri: np.ndarray | None,
+) -> tuple[dict[tuple[int, int], float], dict[tuple[int, int, int, int], float]]:
+    r"""Expand spatial integrals into the nonzero spin-orbital terms of the molecular Hamiltonian.
+
+    Spin orbital ``2 * i`` is spin up and ``2 * i + 1`` spin down on spatial orbital ``i``, as in
+    OpenFermion's ``get_molecular_hamiltonian``, whose ``InteractionOperator`` has the same terms
+    except that it drops values below ``1e-8``. ``eri`` follows OpenFermion's ``(ps|qr)`` order.
+
+    Returns:
+        ``(one_body, two_body)`` mapping ``(p, q) -> h_pq`` and ``(p, q, r, s) -> v_pqrs`` for
+        :math:`\sum h_{pq} f^\dagger_p f_q + \sum v_{pqrs} f^\dagger_p f^\dagger_q f_r f_s`.
+    """
+    one_body: dict[tuple[int, int], float] = {}
+    for p, q in zip(*(idx.tolist() for idx in np.nonzero(h1)), strict=True):
+        value = float(h1[p, q])
+        one_body[(2 * p, 2 * q)] = value
+        one_body[(2 * p + 1, 2 * q + 1)] = value
+    two_body: dict[tuple[int, int, int, int], float] = {}
+    if eri is not None:
+        for p, q, r, s in zip(*(idx.tolist() for idx in np.nonzero(eri)), strict=True):
+            value = 0.5 * float(eri[p, q, r, s])
+            # Orbitals p and s carry one spin, q and r the other or the same one.
+            for spin_ps, spin_qr in ((0, 1), (1, 0), (0, 0), (1, 1)):
+                two_body[(2 * p + spin_ps, 2 * q + spin_qr, 2 * r + spin_qr, 2 * s + spin_ps)] = value
+    return one_body, two_body
 
 
 def _symmetrize_and_truncate_inplace(matrix: np.ndarray, atol: float) -> None:
@@ -523,26 +628,30 @@ class FermionToBosonMapper:
     Important semantics and boundaries:
 
     - **Constant energy offset**: The scalar constant term (nuclear repulsion plus frozen-core
-      energy) is taken unchanged from ``self.hamiltonian.constant`` and stored separately in
-      ``self.constant``. It is **not** included on the diagonal of ``h_matrix`` or in the mapped
-      Fock terms; :meth:`mapping` returns it as ``energy_offset`` together with the terms. Total
-      molecular eigenvalues are given by ``eigval(h_matrix) + self.constant``.
+      energy) is stored separately in ``self.constant``. It is **not** included on the diagonal of
+      ``h_matrix`` or in the mapped Fock terms; :meth:`mapping` returns it as ``energy_offset``
+      together with the terms. Total molecular eigenvalues are given by
+      ``eigval(h_matrix) + self.constant``.
     - **Fixed electron number, unrestricted spin**: ``h_matrix`` acts on all ``n``-electron Slater
       determinants of the ``m`` active spin orbitals. It fixes the electron number but neither the
       spin projection nor the total spin, so its lowest eigenvalue can belong to a different spin
       state than ``multiplicity``. ``multiplicity`` only selects the SCF reference.
     - **SCF reference**: The molecular orbitals come from a PySCF RHF (``multiplicity == 1``) or
       ROHF calculation. If the SCF does not converge, a ``RuntimeWarning`` is emitted and
-      ``self.scf_converged`` is ``False``.
+      ``self.scf_converged`` is ``False``. Orbital indices refer to these molecular orbitals, whose
+      number can be smaller than the number of atomic basis functions when PySCF removes linearly
+      dependent combinations.
     - **Matrix size**: ``h_matrix`` is dense with dimension ``C(m, n)``.
       :meth:`construct_h_fermion`, also when :meth:`mapping` calls it, raises ``ValueError`` before
       allocating it when it would exceed ``max_memory_gib``. :meth:`fci_energy` does not use
       ``h_matrix`` and is not subject to this limit.
-    - **Real normal-ordered molecular Hamiltonians**: The subspace builder expects a real-valued,
-      particle-number-conserving, normal-ordered molecular Hamiltonian with 0-, 1-, and 2-body
-      terms (as returned by OpenFermion's ``get_fermion_operator(hamiltonian)``). Complex
-      coefficients above numerical noise or non-normal-ordered terms raise ``ValueError``.
-    - **Single truncation threshold**: :meth:`construct_h_fermion` assembles all nonzero integrals
+    - **Active-space integrals**: :meth:`construct_h_fermion` computes the integrals of the active
+      orbitals directly with PySCF, folding the frozen core into the constant and the one-body
+      term; two-body integrals are skipped when ``n < 2``. Integrals at the double-precision noise
+      level, at most ``1e3 * eps`` (about ``2e-13``) times the largest one, are treated as zero; no
+      other integral is truncated, unlike OpenFermion's ``get_molecular_hamiltonian``, which drops
+      values below ``1e-8``.
+    - **Single truncation threshold**: :meth:`construct_h_fermion` assembles all these integrals
       and symmetrizes the matrix without truncating it, so ``h_matrix`` is exactly symmetric and
       complete. Small matrix elements are dropped only once, by the ``atol`` of :meth:`mapping`
       (default ``1e-8``), so its result does not depend on earlier calls.
@@ -589,9 +698,12 @@ class FermionToBosonMapper:
 
         self.molecule: MolecularData | None = None
         self.scf_converged: bool | None = None
-        self.hamiltonian: InteractionOperator | None = None
         self.constant: float | None = None
-        self.fermion_op: FermionOperator | None = None
+        # Active-space integrals (h1, eri) of construct_h_fermion(); eri is None until needed.
+        self._h1: np.ndarray | None = None
+        self._eri: np.ndarray | None = None
+        self._hamiltonian: InteractionOperator | None = None
+        self._fermion_op: FermionOperator | None = None
         self.basis_f: list[FermionState] | None = None
         self.h_matrix: np.ndarray | None = None
         self.h_fock: FockHamiltonian | None = None
@@ -649,22 +761,57 @@ class FermionToBosonMapper:
         active = self.active_orbitals
         return None if active is None else 2 * len(active)
 
+    @property
+    def hamiltonian(self) -> 'InteractionOperator | None':
+        """Active-space Hamiltonian as an OpenFermion ``InteractionOperator``, built on first access.
+
+        It has the same integrals and constant as ``h_matrix`` and ``self.constant``, without
+        OpenFermion's ``1e-8`` truncation. ``None`` before :meth:`construct_h_fermion`.
+        """
+        if self._hamiltonian is None and self._h1 is not None:
+            from openfermion import InteractionOperator
+
+            if self._eri is None:
+                pyscf_data = self.molecule._pyscf_data
+                self._eri = _active_space_integrals(
+                    pyscf_data['mol'], pyscf_data['scf'], self.frozen_orbitals, self.active_orbitals, two_body=True
+                )[2]
+            one_body, two_body = _spin_orbital_terms(self._h1, self._eri)
+            one_body_tensor = np.zeros((self.m, self.m))
+            two_body_tensor = np.zeros((self.m,) * 4)
+            for key, value in one_body.items():
+                one_body_tensor[key] = value
+            for key, value in two_body.items():
+                two_body_tensor[key] = value
+            self._hamiltonian = InteractionOperator(self.constant, one_body_tensor, two_body_tensor)
+        return self._hamiltonian
+
+    @property
+    def fermion_op(self) -> 'FermionOperator | None':
+        """:attr:`hamiltonian` as an OpenFermion ``FermionOperator``, built on first access.
+
+        OpenFermion drops its coefficients below ``EQ_TOLERANCE`` (``1e-8``), including a small
+        constant term. ``None`` before :meth:`construct_h_fermion`.
+        """
+        if self._fermion_op is None and self.hamiltonian is not None:
+            from openfermion import get_fermion_operator
+
+            self._fermion_op = get_fermion_operator(self.hamiltonian)
+        return self._fermion_op
+
     def construct_h_fermion(self, max_memory_gib: float = 4.0) -> np.ndarray:
         """Build the molecular fermionic Hamiltonian matrix in the active ``n``-electron subspace.
 
-        Runs an SCF calculation with PySCF via OpenFermion (once per mapper, shared with
-        :meth:`fci_energy`), extracts the normal-ordered molecular Hamiltonian in the configured
-        active space, and assembles the real-valued subspace matrix. The matrix is symmetrized as
-        :math:`(H + H^T) / 2` but not truncated; small elements are dropped only by
-        :meth:`mapping`. No FCI calculation is run here; see :meth:`fci_energy`. The scalar
-        constant energy offset (nuclear repulsion plus frozen-core energy) is stored on
-        ``self.constant`` and is **not** added to the diagonal of the returned matrix. The matrix
-        and ``self.constant`` are built from ``self.hamiltonian`` (an OpenFermion
-        ``InteractionOperator``). ``self.fermion_op`` holds the same Hamiltonian as a
-        ``FermionOperator`` for use with OpenFermion; OpenFermion drops its coefficients below
-        ``EQ_TOLERANCE`` (``1e-8``), including a small constant term, so it is not used here.
-        When ``active_orbitals`` was omitted (``None``), all non-frozen spatial orbitals are
-        selected and reported by ``self.active_orbitals`` and ``self.m`` afterwards.
+        Runs an SCF calculation with PySCF (once per mapper, shared with :meth:`fci_energy`),
+        computes the integrals of the active orbitals with PySCF, and assembles the real-valued
+        subspace matrix. Only the active orbitals are transformed, and two-body integrals are
+        skipped when ``n < 2``. The matrix is symmetrized as :math:`(H + H^T) / 2` but not
+        truncated; small elements are dropped only by :meth:`mapping`. No FCI calculation is run
+        here; see :meth:`fci_energy`. The scalar constant energy offset (nuclear repulsion plus
+        frozen-core energy) is stored on ``self.constant`` and is **not** added to the diagonal of
+        the returned matrix. When ``active_orbitals`` was omitted (``None``), all non-frozen
+        molecular orbitals are selected and reported by ``self.active_orbitals`` and ``self.m``
+        afterwards.
 
         Args:
             max_memory_gib: Upper bound in GiB on the dense float64 matrix of dimension
@@ -683,8 +830,6 @@ class FermionToBosonMapper:
             _check_matrix_size(self.n, 2 * len(self._requested_active_orbitals), max_memory_gib)
 
         molecule = self._run_scf()
-        from openfermion import get_fermion_operator
-
         n_orbitals = int(molecule.n_orbitals)
         for idx in self.frozen_orbitals:
             if idx >= n_orbitals:
@@ -702,17 +847,16 @@ class FermionToBosonMapper:
             active_orbitals = self._requested_active_orbitals
         m = 2 * len(active_orbitals)
 
-        hamiltonian = molecule.get_molecular_hamiltonian(
-            occupied_indices=list(self.frozen_orbitals) if self.frozen_orbitals else None,
-            active_indices=list(active_orbitals),
+        pyscf_data = molecule._pyscf_data
+        constant, h1, eri = _active_space_integrals(
+            pyscf_data['mol'], pyscf_data['scf'], self.frozen_orbitals, active_orbitals, two_body=self.n >= 2
         )
-        fermion_op = get_fermion_operator(hamiltonian)
-        h_matrix, basis_f, constant = _compute_hamiltonian_matrix(hamiltonian, self.n, m, atol=0.0)
+        h_matrix, basis_f = _assemble_hamiltonian_matrix(*_spin_orbital_terms(h1, eri), self.n, m)
 
         self._resolved_active_orbitals = active_orbitals
-        self.hamiltonian = hamiltonian
         self.constant = constant
-        self.fermion_op = fermion_op
+        self._h1, self._eri = h1, eri
+        self._hamiltonian = self._fermion_op = None
         self.basis_f = basis_f
         self.h_matrix = h_matrix
         self.h_fock = None
@@ -744,19 +888,21 @@ class FermionToBosonMapper:
 
         molecule = MolecularData(list(self.geometry), self.basis, self.multiplicity, self.charge)
         pyscf_molecule = prepare_pyscf_molecule(molecule)
-        molecule.n_orbitals = int(pyscf_molecule.nao_nr())
-        molecule.n_qubits = 2 * molecule.n_orbitals
         molecule.nuclear_repulsion = float(pyscf_molecule.energy_nuc())
         scf = run_module.compute_scf(pyscf_molecule)
         scf.verbose = 0
         scf.run()
+        # PySCF drops linearly dependent combinations of basis functions, so there can be fewer
+        # molecular orbitals than basis functions (run_pyscf uses the basis function count).
+        molecule.n_orbitals = int(scf.mo_coeff.shape[1])
+        molecule.n_qubits = 2 * molecule.n_orbitals
         molecule.hf_energy = float(scf.e_tot)
         molecule._pyscf_data = {'mol': pyscf_molecule, 'scf': scf}
         molecule.canonical_orbitals = scf.mo_coeff.astype(float)
         molecule.orbital_energies = scf.mo_energy.astype(float)
-        molecule.one_body_integrals, molecule.two_body_integrals = run_module.compute_integrals(pyscf_molecule, scf)
         molecule.overlap_integrals = scf.get_ovlp()
-        # Same result type as run_pyscf, whose integral properties use the in-memory PySCF data.
+        # Same result type as run_pyscf. Its full-space one- and two-body integral properties are
+        # computed from the in-memory PySCF data only when accessed; the mapper does not need them.
         pyscf_molecular_data = PyscfMolecularData.__new__(PyscfMolecularData)
         pyscf_molecular_data.__dict__.update(molecule.__dict__)
         molecule = pyscf_molecular_data

@@ -424,6 +424,100 @@ def test_constant_below_openfermion_tolerance_is_kept():
 
 
 @requires_qchem
+def test_integrals_below_openfermion_tolerance_are_kept():
+    # HeH+ at 5 Angstrom: the exchange-type integral (01|10) = 2.7e-9 Hartree couples |01> and
+    # |23>. OpenFermion's get_molecular_hamiltonian drops it, the mapper keeps it.
+    mapper = make_mapper(geometry=[('He', (0.0, 0.0, 0.0)), ('H', (0.0, 0.0, 5.0))], charge=1)
+    h_fock = mapper.mapping(atol=0)
+    integral = mapper.molecule.two_body_integrals[0, 0, 1, 1]
+    assert 0 < integral < 1e-8
+    assert (mapper.basis_f[0], mapper.basis_f[-1]) == ((0, 1), (2, 3))
+    assert mapper.h_matrix[0, -1] == pytest.approx(integral, rel=1e-10)
+    bra, ket = mapper.map_dic[(0, 1)], mapper.map_dic[(2, 3)]
+    assert any((b, k) == (bra, ket) for _, b, k in h_fock.terms)
+    assert mapper.hamiltonian.two_body_tensor[0, 1, 3, 2] == pytest.approx(0.5 * integral, rel=1e-10)
+    h_openfermion, _, _ = _compute_hamiltonian_matrix(
+        mapper.molecule.get_molecular_hamiltonian(), mapper.n, mapper.m, atol=0.0
+    )
+    assert h_openfermion[0, -1] == 0
+
+
+@requires_qchem
+@pytest.mark.parametrize(
+    ('molecule', 'overrides'),
+    [
+        ('h2', {'multiplicity': 3}),
+        ('h2', {'geometry': [('H', (0.0, 0.0, 0.0)), ('H', (0.0, 0.0, 1.0))], 'multiplicity': 2, 'charge': 1}),
+        ('lih', {}),
+        ('lih', {'frozen_orbitals': [0], 'active_orbitals': [1, 2, 5]}),
+        ('lih', {'multiplicity': 3, 'frozen_orbitals': [0]}),
+    ],
+)
+def test_active_space_integrals_match_openfermion(molecule, overrides):
+    # PySCF active-space integrals reproduce OpenFermion's get_molecular_hamiltonian apart from its
+    # 1e-8 truncation, including frozen-core folding and open shells.
+    mapper = make_mapper(molecule, **overrides)
+    h_f = mapper.construct_h_fermion()
+    reference = mapper.molecule.get_molecular_hamiltonian(
+        occupied_indices=list(mapper.frozen_orbitals) or None, active_indices=list(mapper.active_orbitals)
+    )
+    h_ref, _, _ = _compute_hamiltonian_matrix(reference, mapper.n, mapper.m, atol=0.0)
+    np.testing.assert_allclose(h_f, h_ref, rtol=0, atol=1e-8)
+    assert mapper.constant == pytest.approx(reference.constant, abs=1e-12)
+    np.testing.assert_allclose(mapper.hamiltonian.one_body_tensor, reference.one_body_tensor, rtol=0, atol=1e-8)
+    np.testing.assert_allclose(mapper.hamiltonian.two_body_tensor, reference.two_body_tensor, rtol=0, atol=1e-8)
+
+
+@requires_qchem
+def test_orbital_count_follows_scf_with_linear_dependencies():
+    # H2 at 0.30 Angstrom in aug-cc-pVTZ: PySCF keeps 45 molecular orbitals of 46 basis functions.
+    mapper = make_mapper(geometry=[('H', (0.0, 0.0, 0.0)), ('H', (0.0, 0.0, 0.30))], basis='aug-cc-pvtz')
+    # The default active space has 2 * 45 spin orbitals, so C(90, 2) = 4005 determinants.
+    with pytest.raises(ValueError, match='dimension 4005'):
+        mapper.construct_h_fermion(max_memory_gib=1e-3)
+    assert mapper.molecule.n_orbitals == mapper.molecule._pyscf_data['scf'].mo_coeff.shape[1] == 45
+    assert mapper.molecule._pyscf_data['mol'].nao_nr() == 46
+    assert mapper.fci_energy() < mapper.molecule.hf_energy
+    with pytest.raises(ValueError, match='active_orbitals entry 45 is out of range for 45'):
+        make_mapper(geometry=mapper.geometry, basis='aug-cc-pvtz', active_orbitals=[44, 45]).construct_h_fermion()
+
+
+@requires_qchem
+def test_integrals_are_computed_on_demand(monkeypatch):
+    from pyscf import ao2mo
+
+    # fci_energy() needs neither the full-space integrals of OpenFermion nor the mapper's ones.
+    mapper = make_mapper('lih', basis='6-31g')
+    mapper.fci_energy()
+    assert mapper.molecule._one_body_integrals is None
+    assert mapper.molecule._two_body_integrals is None
+    assert mapper._h1 is None
+
+    # A small active space transforms only its own orbitals.
+    lih = make_mapper('lih', frozen_orbitals=[0], active_orbitals=[1, 2])
+    lih.construct_h_fermion()
+    assert lih._eri.shape == (2, 2, 2, 2)
+    assert lih.molecule._two_body_integrals is None
+
+    # With one active electron the two-body integrals cannot contribute and are not computed,
+    # until the full Hamiltonian is requested.
+    real_full = ao2mo.full
+
+    def no_two_body(*args, **kwargs):
+        raise AssertionError('two-body integrals are not needed')
+
+    cation = make_mapper('lih', multiplicity=2, charge=1, frozen_orbitals=[0], active_orbitals=[1, 2, 3])
+    monkeypatch.setattr(ao2mo, 'full', no_two_body)
+    h_cation = cation.construct_h_fermion()
+    assert cation.n == 1
+    assert cation._eri is None
+    monkeypatch.setattr(ao2mo, 'full', real_full)
+    assert np.count_nonzero(cation.hamiltonian.two_body_tensor) > 0
+    h_from_operator, _, _ = _compute_hamiltonian_matrix(cation.hamiltonian, cation.n, cation.m, atol=0.0)
+    np.testing.assert_allclose(h_cation, h_from_operator, rtol=0, atol=1e-14)
+
+
+@requires_qchem
 def test_mapping_and_fci_energy_can_be_called_on_their_own(monkeypatch):
     import openfermionpyscf._run_pyscf as run_module
 
@@ -477,7 +571,8 @@ def test_mapping_atol_is_the_only_truncation():
     lih = make_mapper('lih')
     h_lih = lih.construct_h_fermion()
     h_ref, _, _ = _compute_hamiltonian_matrix(lih.hamiltonian, lih.n, lih.m, atol=0.0)
-    np.testing.assert_array_equal(h_lih, h_ref)
+    # Same terms summed in another order.
+    np.testing.assert_allclose(h_lih, h_ref, rtol=0, atol=1e-14)
     n_tiny = np.count_nonzero((h_lih != 0) & (np.abs(h_lih) <= 1e-8))
     assert n_tiny > 0
     assert len(lih.mapping(atol=0).terms) == np.count_nonzero(h_lih)
